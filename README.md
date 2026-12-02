@@ -4,8 +4,9 @@ A text-mode Xbox 360 app that pairs a DVD drive to the console, so drives can be
 
 > [!WARNING]
 > This has been tested on a console with MTK based drives (Samsung, BenQ, LiteOn) and on
-> Hitachi GDR-3120L drives. The GDR-3120L has been tested, but use caution: these drives hard
-> brick easily.
+> Hitachi GDR-3120L drives. The GDR-3120L has shown to have both successes and hard brick failures
+> the bricks still need to be investigated. If you experience a brick, exit the app using the guide
+> and retry- do NOT press A to reboot
 
 **This only works on consoles with a patched hypervisor that allows access to the DVD key**. A stock hypervisor refuses to hand out the key (`0xC8000002`).
 
