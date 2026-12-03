@@ -131,9 +131,13 @@ a tool is broken.
   - **Hitachi GDR3120L rev `0047`: bricked.** Before the sense buffer was added, the unlock
     (`BB/30` + 16×`FF`) succeeded, then the set-key write timed out ("SATA: command timed out",
     "reset timed out", `0xC000016B`), and the drive was left unusable.
-  - **Hitachi GDR3120L with the current build:** rev `0079` paired; rev `0047` failed again with
+  - **Hitachi GDR3120L with the current build:** revs `0059` and `0079` paired; rev `0047` failed again with
     `0xC000016B` on the set-key write (no disc in the drive). Both failures so far are `0047`.
-    Details and the unimplemented ready-wait idea are in `HITACHI.md`.
+    Details are in `HITACHI.md`.
+  - **Ready wait before every key write** (`OddWaitReady`): TEST UNIT READY repeated while
+    `0xC00000A3`/`0xC0000185`, up to 80 × 250 ms (the kernel's boot loop limits); a timeout or
+    never-ready aborts without writing. Added for Hitachi (libxenon had to do the same); not in
+    the recovery. Untested on `0047` so far.
 - **Never reboot or power off after a failed pairing** (user: it bricks the drive). The failure
   prompt only offers A = retry; the Guide button is the only other way out. Don't add a reboot
   option there.

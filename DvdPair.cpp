@@ -54,6 +54,7 @@ long NtDeviceIoControlFile(void* FileHandle, void* Event, void* ApcRoutine, void
                            void* InputBuffer, unsigned long InputBufferLength,
                            void* OutputBuffer, unsigned long OutputBufferLength);
 long NtWaitForSingleObjectEx(void* Handle, char WaitMode, int Alertable, void* Timeout);
+long KeDelayExecutionThread(char WaitMode, int Alertable, long long* Interval);
 // KeyVault export (no public header; confirmed from xboxkrnld.exe.i64). This tool only
 // ever reads the KeyVault.
 long XeKeysGetKey(unsigned long Index, void* Buffer, unsigned long* Length);
@@ -239,11 +240,47 @@ static DVDP_STATUS OddReadKeyPage(void* handle, unsigned char outKey[DVDP_DVD_KE
     return st;
 }
 
-// Unlock (BB/30 + 16x0xFF) then set (BB/30 + key) (recovery sub_920D7B80).
+// TEST UNIT READY (all-zero CDB, no data transfer).
+static DVDP_STATUS OddTestUnitReady(void* handle)
+{
+    ODD_SCSI_REQUEST req;
+    OddInitRequest(&req, 0, 0, 0);
+    return OddIoctl(handle, &req);
+}
+
+// Wait until the drive is ready for a command, as the kernel's own boot loop does
+// (SataCdRomInitialize: up to 80 tries, 250 ms apart, while "not ready" (0xC00000A3) or
+// "I/O device error" (0xC0000185)). Hitachi drives can hang if a command arrives while they're
+// still busy, which libxenon also had to wait for. Any other answer, including "no media"
+// (0xC0000013), means the drive is responding. Not in the recovery: the tool's own addition.
+static DVDP_STATUS OddWaitReady(void* handle)
+{
+    for (int i = 0; i < 80; ++i) {
+        DVDP_STATUS st = OddTestUnitReady(handle);
+        if ((unsigned)st != 0xC00000A3u && (unsigned)st != 0xC0000185u) {
+            DVDP_TRACE("  [trace] drive ready after %d wait(s) (0x%08X)\n", i, (unsigned)st);
+            // A timeout means the drive has stopped responding: don't send it a write.
+            if ((unsigned)st == 0xC000016Bu || (unsigned)st == 0xC00000B5u)
+                return st;
+            return 0;
+        }
+        long long interval = -2500000;                // 250 ms, relative
+        KeDelayExecutionThread(1 /*UserMode*/, 0, &interval);
+    }
+    DVDP_TRACE("  [trace] drive still not ready after 80 waits\n");
+    return (DVDP_STATUS)0xC00000A3L;
+}
+
+// Unlock (BB/30 + 16x0xFF) then set (BB/30 + key) (recovery sub_920D7B80), waiting for the drive
+// to be ready before each write.
 static DVDP_STATUS OddWriteKey(void* handle, const unsigned char key[DVDP_DVD_KEY_SIZE])
 {
-    DVDP_STATUS st = OddModeSelect(handle, ODD_PAGE_SELECT_SET_KEY, 0x30, kUnlockKey,
-                                   ODD_MODE_DATA_LENGTH_SET_KEY);
+    DVDP_STATUS st = OddWaitReady(handle);
+    if (DVDP_SUCCESS(st))
+        st = OddModeSelect(handle, ODD_PAGE_SELECT_SET_KEY, 0x30, kUnlockKey,
+                           ODD_MODE_DATA_LENGTH_SET_KEY);
+    if (DVDP_SUCCESS(st))
+        st = OddWaitReady(handle);
     if (DVDP_SUCCESS(st))
         st = OddModeSelect(handle, ODD_PAGE_SELECT_SET_KEY, 0x30, key,
                            ODD_MODE_DATA_LENGTH_SET_KEY);
@@ -253,8 +290,11 @@ static DVDP_STATUS OddWriteKey(void* handle, const unsigned char key[DVDP_DVD_KE
 // A5/10 authenticate with a 16-byte key (recovery sub_920D7DD8).
 static DVDP_STATUS OddAuthenticateKey(void* handle, const unsigned char key[DVDP_DVD_KEY_SIZE])
 {
-    return OddModeSelect(handle, ODD_PAGE_SELECT_AUTHENTICATE, 0x10, key,
-                         ODD_MODE_DATA_LENGTH_SHORT);
+    DVDP_STATUS st = OddWaitReady(handle);
+    if (DVDP_SUCCESS(st))
+        st = OddModeSelect(handle, ODD_PAGE_SELECT_AUTHENTICATE, 0x10, key,
+                           ODD_MODE_DATA_LENGTH_SHORT);
+    return st;
 }
 
 //==============================================================================
@@ -300,12 +340,10 @@ DVDP_STATUS Odd_CheckDisc(int* outDiscPresent)
     if (!DVDP_SUCCESS(st))
         return st;
 
-    // TEST UNIT READY (all-zero CDB, no data). Ready = a disc is loaded; "not ready, medium not
-    // present" (sense 2/3A, 0xC0000013) = no disc. Plain "not ready" means the drive is still
-    // working on a disc (e.g. spinning up), so count that as a disc too.
-    ODD_SCSI_REQUEST req;
-    OddInitRequest(&req, 0, 0, 0);
-    st = OddIoctl(h, &req);
+    // Ready = a disc is loaded; "not ready, medium not present" (sense 2/3A, 0xC0000013) = no
+    // disc. Plain "not ready" means the drive is still working on a disc (e.g. spinning up),
+    // so count that as a disc too.
+    st = OddTestUnitReady(h);
     NtClose(h);
 
     if (DVDP_SUCCESS(st) || (unsigned)st == 0xC00000A3u) {

@@ -27,7 +27,7 @@ This tool does not change the DVD key, it will only read it from the Keyvault an
 
 | Manufacturer | Model | Firmware revisions | Pairing path |
 |---|---|---|---|
-| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (tested, but use caution; `0079` paired, `0047` has failed) |
+| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (tested, but use caution; `0059` and `0079` paired, `0047` has failed) |
 | Hitachi-LG | DL10N | `0500` `0502` | Asks: OLD or NEW |
 | Samsung | TS-H943A | `ms25` `ms28` | OLD |
 | BenQ | VAD6038 | `6243` `6493` `0442` `0443` | OLD (every revision) |

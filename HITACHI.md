@@ -2,15 +2,17 @@
 
 Status: **tested, but use caution.** Some GDR3120L drives have paired with the current build, but
 another tester has since hit the same `0xC000016B` on the set-key write (see "It happened again"
-below). The ready wait described below still isn't implemented.
+below). The tool now waits for the drive to be ready before each key write (see "Ready wait");
+that's untested on a `0047` so far.
 
 | Revision | Result | Notes |
 |---|---|---|
 | `0047` | Bricked (original, older build) | set-key timed out after the unlock |
 | `0047` | Failed, `0xC000016B` (current build) | no disc in the drive |
+| `0059` | Paired | |
 | `0079` | Paired | |
 
-Both failures so far are `0047`. The kernel groups `0046`/`0047` together, separate from
+Both failures so far are `0047`, and both later revisions tried (`0059`, `0079`) paired. The kernel groups `0046`/`0047` together, separate from
 `0058`/`0059` and `0078`/`0079` (the HCDF patch table below), so the older firmware is the leading
 suspect. Revisions of the other successful drives weren't recorded. The tool now warns before
 pairing a GDR3120L on firmware `0047` or older and asks for X (not A) to confirm.
@@ -83,22 +85,22 @@ build has since paired Lite-On drives and a number of GDR3120L drives without th
   XGD3 disc (`SataCdRomXGD2AuthenticationSequence` → `SataCdRomActivateHCDFRuntimePatch`), using
   Hitachi vendor commands (`E7` read/write, enable flash exe, jump to RAM).
 
-## Fallback if a drive ever hangs (not implemented)
+## Ready wait (implemented)
 
-A similar hang was seen with libxenon, where an extra wait for the drive to be ready before
-sending a command avoided it. Neither the recovery nor the kernel waits between unlock and set-key,
-so this would be the tool's own addition:
+A similar hang was seen with libxenon, where Hitachi drives hung unless the code waited for the
+drive to be ready before sending a command. Neither the recovery nor the kernel waits between
+unlock and set-key, so this is the tool's own addition (`OddWaitReady` in `DvdPair.cpp`):
 
-1. **Ready wait before each key write.** Before each MODE SELECT (unlock, set key, and A5/10 on
-   the NEW path), issue IOCTL `0x24800` on the open `\Device\CdRom0` handle until it returns
-   something other than `0xC00000A3`/`0xC0000185`, with the kernel's limits: up to 80 tries,
-   250 ms apart. Give up without sending the write if the drive never becomes ready.
-2. **Optional settle delay after the unlock**, if the ready wait alone isn't enough. Its length
-   would need to come from testing.
-3. **Trace both** in debug builds: each `0x24800` status and how long the wait took.
+- **Before each key write** (unlock, set key, and A5/10 on the NEW path) the tool sends TEST UNIT
+  READY and repeats it while the drive answers "not ready" (`0xC00000A3`) or "I/O device error"
+  (`0xC0000185`), up to 80 times, 250 ms apart: the kernel's own boot-time limits.
+- Any other answer, including "no media" (`0xC0000013`), counts as ready.
+- If the drive never becomes ready, or the check itself times out (`0xC000016B`/`0xC00000B5`), the
+  write isn't sent and pairing fails, so the retry prompt appears.
+- Debug builds trace each check and how many waits it took.
 
-Open question: what exactly did the libxenon fix wait on (busy bit, ready bit, a fixed delay after
-reset)? Matching it would make this more than a guess.
+Possible next step if `0047` still hangs: a fixed settle delay after the unlock, with its length
+found by testing.
 
 ## Untested guess about the bricked drive
 
@@ -108,13 +110,13 @@ no disc in the drive would rule this out.
 
 ## Testing
 
-The current build, unchanged, was tested on a number of GDR3120L drives and paired them without
-hanging (user-reported), so step 1 of the fallback was never needed. If a drive does hang:
+If a drive hangs:
 
 1. **No disc in the drive** (the tool now checks this). Never power the console off after a
    failed attempt; retry from the tool instead.
 2. Use a debug build and record every `SCSI CDB` and `sense` line.
-3. **If it still times out**, try the ready wait above on a drive that can be lost.
+3. **If it still times out** with the ready wait, check the trace for how long the drive took to
+   become ready after the unlock, and try a settle delay on a drive that can be lost.
 4. **Confirm pairing** by rebooting and reading a disc, since GDR3120L firmware rejects the key
    read (MODE SENSE page `0x25`).
 5. Note the revision of every drive tested, and whether it survived.
