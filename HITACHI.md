@@ -1,9 +1,53 @@
 # Hitachi-LG GDR3120L: notes
 
-Status: **tested, but use caution.** The current build has paired a number of GDR3120L drives
-(user-reported), so whatever caused the brick below was resolved by the later fixes, most likely
-the 18-byte sense buffer. The ready wait described below was never needed or implemented; it's
-kept here in case a drive ever hangs again.
+Status: **tested, but use caution.** Some GDR3120L drives have paired with the current build, but
+another tester has since hit the same `0xC000016B` on the set-key write (see "It happened again"
+below). The ready wait described below still isn't implemented.
+
+| Revision | Result | Notes |
+|---|---|---|
+| `0047` | Bricked (original, older build) | set-key timed out after the unlock |
+| `0047` | Failed, `0xC000016B` (current build) | no disc in the drive |
+| `0079` | Paired | |
+
+Both failures so far are `0047`. The kernel groups `0046`/`0047` together, separate from
+`0058`/`0059` and `0078`/`0079` (the HCDF patch table below), so the older firmware is the leading
+suspect. Revisions of the other successful drives weren't recorded. The tool now warns before
+pairing a GDR3120L on firmware `0047` or older and asks for X (not A) to confirm.
+
+## It happened again (current build)
+
+A tester's GDR3120L rev `0047` failed with `0xC000016B` on the second `OddModeSelect` in
+`OddWriteKey`: the unlock went through, the set-key write didn't. There was no disc in the drive,
+which rules out the HCDF/XGD3 theory below for this failure.
+
+What `0xC000016B` means, from `SataChannelTimer` in both the 11775 and 17489 kernels:
+
+1. Every pass-through command gets a fixed **12 s** timeout (`SataCdRomIssueAtapiRequest` sets
+   the channel's countdown to 12, ticked by a 1 s timer). The tool can't change it.
+2. When it expires the kernel prints "SATA: command timed out" and resets the drive.
+3. The reset gets **20 s** (200 × 100 ms, `SataChannelResetDevice`). If the drive is still busy
+   at the end, the kernel prints "SATA: reset timed out" and fails the request with
+   `0xC000016B` (on a devkit it also hits `DbgBreakPoint`).
+
+So the drive stayed busy for more than 30 s after receiving the key. The recovery runs under the
+same limits, so it doesn't get more time than the tool does; whatever differs is the drive's state
+when the write arrives. Because the same build paired other GDR3120L drives, the cause looks
+state- or revision-dependent rather than a wrong command. Leading suspects, none confirmed:
+
+- **A disc in the drive.** The 17489 kernel's Hitachi-only "HCDF runtime patch" runs patched code
+  in the drive's RAM after an XGD3 disc is authenticated (see below). A drive in that state may not
+  handle a vendor mode-page write. The recovery always runs with its own (non-XGD3) disc instead.
+- **The drive was busy** spinning up or reading when the write arrived. The kernel only waits
+  100 ms for the busy bit before each command.
+- **Specific firmware revisions** handling the key write differently.
+
+The tool now offers a retry after a failed pairing instead of forcing a reboot, and refuses to pair
+while a disc is in the drive (it asks the user to eject the disc and re-run the program).
+
+**Never power the console off after a failed pairing:** it bricks the drive. Retry from the tool
+instead. Asking testers for the revision, disc state and debug trace of any failure would narrow
+this down.
 
 ## What happened
 
@@ -67,7 +111,8 @@ no disc in the drive would rule this out.
 The current build, unchanged, was tested on a number of GDR3120L drives and paired them without
 hanging (user-reported), so step 1 of the fallback was never needed. If a drive does hang:
 
-1. **No disc in the drive**, console fully powered off and on before each attempt.
+1. **No disc in the drive** (the tool now checks this). Never power the console off after a
+   failed attempt; retry from the tool instead.
 2. Use a debug build and record every `SCSI CDB` and `sense` line.
 3. **If it still times out**, try the ready wait above on a drive that can be lost.
 4. **Confirm pairing** by rebooting and reading a disc, since GDR3120L firmware rejects the key

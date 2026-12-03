@@ -16,7 +16,9 @@ This tool does not change the DVD key, it will only read it from the Keyvault an
 
 - **A** — pair drive to this console (writes the console's current KeyVault DVD key into the
   drive; KeyVault untouched). On a DG-16D4S, DG-16D5S, DL10N or unrecognized firmware it asks
-  X=OLD / Y=NEW. Once an attempt has run, the tool only offers "Press A to reboot".
+  X=OLD / Y=NEW. After a successful pairing the tool only offers "Press A to reboot"; after a
+  failed one it only offers A = retry (no reboot). On a Hitachi GDR3120L with firmware `0047` or
+  older it first warns and asks for X to confirm.
 - **X** — read and print the drive's current key. Not every drive supports this: `0xC0000010`
   means the drive rejected the request, not that it can't be paired.
 - **BACK** — return to the dashboard (no reboot).
@@ -25,7 +27,7 @@ This tool does not change the DVD key, it will only read it from the Keyvault an
 
 | Manufacturer | Model | Firmware revisions | Pairing path |
 |---|---|---|---|
-| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (tested, but use caution) |
+| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (tested, but use caution; `0079` paired, `0047` has failed) |
 | Hitachi-LG | DL10N | `0500` `0502` | Asks: OLD or NEW |
 | Samsung | TS-H943A | `ms25` `ms28` | OLD |
 | BenQ | VAD6038 | `6243` `6493` `0442` `0443` | OLD (every revision) |

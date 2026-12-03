@@ -128,11 +128,62 @@ static void ReportPairStatus(DVDP_STATUS st)
         dprintf("  FAILED (0x%08X)\n", (unsigned)st);
 }
 
-// Run a pairing attempt; if it defers to the user, let them pick the method.
-// Returns nonzero once an attempt has run (whatever the result), 0 if cancelled.
-static int DoPair()
+// Returns nonzero (and tells the user to eject it) if a disc is in the drive. A disc can leave
+// the drive busy or running disc-specific code, so pairing only runs with the drive empty.
+static int DiscInDrive()
 {
-    dprintf("\nPairing drive to this console (KeyVault key -> drive)...\n");
+    int present = 0;
+    DVDP_STATUS st = Odd_CheckDisc(&present);
+    if (st < 0)
+        dprintf("Couldn't check for a disc in the drive (0x%08X).\n", (unsigned)st);
+    if (present)
+        dprintf("A disc is in the drive. Eject the disc, then re-run this program.\n");
+    return present;
+}
+
+// Hitachi GDR3120L firmware 0047 and older has failed and bricked drives (see HITACHI.md), so
+// make the user confirm with X (not A, so a repeated A press can't confirm it) before pairing.
+// Returns nonzero to go ahead.
+static int ConfirmOldHitachi()
+{
+    DVD_DRIVE_INFO di;
+    if (Odd_DetectDrive(&di) < 0 || di.Family != DVD_FAMILY_HITACHI)
+        return 1;
+    int rev = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (di.Revision[i] < '0' || di.Revision[i] > '9')
+            return 1;                        // not a numeric revision
+        rev = rev * 10 + (di.Revision[i] - '0');
+    }
+    if (rev > 47)
+        return 1;
+
+    dprintf("WARNING: Hitachi GDR3120L firmware %s.\n", di.Revision);
+    dprintf("Pairing has failed and bricked drives on firmware 0047 and older.\n");
+    dprintf("Are you sure you want to continue?\n");
+    dprintf("    X = Yes, pair anyway\n");
+    dprintf("    B = Cancel\n");
+    WaitAllReleased();
+    for (;;) {
+        WORD b = PollButtons();
+        if (b & XINPUT_GAMEPAD_X) { WaitAllReleased(); return 1; }
+        if (b & XINPUT_GAMEPAD_B) { dprintf("  Cancelled.\n"); WaitAllReleased(); return 0; }
+        Sleep(16);
+    }
+}
+
+// Run a pairing attempt; if it defers to the user, let them pick the method.
+// Returns nonzero once an attempt has run (its result in *outStatus), 0 if cancelled.
+static int DoPair(DVDP_STATUS* outStatus)
+{
+    dprintf("\n");
+    if (DiscInDrive()) {
+        WaitAllReleased();
+        return 0;
+    }
+    if (!ConfirmOldHitachi())
+        return 0;
+    dprintf("Pairing drive to this console (KeyVault key -> drive)...\n");
     DVDP_STATUS st = DvdPair_PairConnectedDrive(DVDP_ODD_AUTO);
 
     int chooseMethod = ((unsigned)st == (unsigned)DVDP_STATUS_CHOOSE_METHOD);
@@ -161,10 +212,11 @@ static int DoPair()
     }
     ReportPairStatus(st);
     WaitAllReleased();
+    *outStatus = st;
     return 1;
 }
 
-// After a pairing attempt the only way on is a reboot, so the console picks up the drive.
+// After a successful pairing the only way on is a reboot, so the console picks up the drive.
 static void WaitForRebootPress()
 {
     dprintf("\nPress A to reboot.\n");
@@ -172,6 +224,34 @@ static void WaitForRebootPress()
         if (PollButtons() & XINPUT_GAMEPAD_A)
             HalReturnToFirmware(HalReturnToFirmwareReboot);
         Sleep(16);
+    }
+}
+
+// Pair, and on failure offer only a retry. Rebooting after a failed write can brick the drive,
+// and the drive may be left unlocked, so neither a reboot nor the menu is offered; the Guide
+// button is the only other way out.
+static void PairWithRetry()
+{
+    int attempted = 0;
+    DVDP_STATUS st = 0;
+    for (;;) {
+        DVDP_STATUS result;
+        if (DoPair(&result)) {
+            attempted = 1;
+            st = result;
+        } else if (!attempted) {
+            return;                          // cancelled before anything ran: back to the menu
+        }
+        if (st >= 0)
+            WaitForRebootPress();            // doesn't return
+
+        dprintf("\nPairing failed. Do NOT reboot or power off the console.\n");
+        dprintf("A = Retry pairing\n");
+        WaitAllReleased();
+        for (;;) {
+            if (PollButtons() & XINPUT_GAMEPAD_A) { WaitAllReleased(); break; }
+            Sleep(16);
+        }
     }
 }
 
@@ -214,18 +294,18 @@ VOID __cdecl main()
     dprintf("--------------------------------------------------------------\n");
     CheckKernel();
     ShowDrive();
+    int discBlocked = DiscInDrive();
     dprintf("--------------------------------------------------------------\n");
-    dprintf("A = Pair drive to this console (KeyVault key -> drive)\n");
-    dprintf("X = Read current drive key\n");
+    if (!discBlocked) {
+        dprintf("A = Pair drive to this console (KeyVault key -> drive)\n");
+        dprintf("X = Read current drive key\n");
+    }
     dprintf("BACK = Exit to dashboard\n");
 
     for (;;) {
         WORD b = PollButtons();
-        if (b & XINPUT_GAMEPAD_A) {
-            if (DoPair())
-                WaitForRebootPress();
-        }
-        else if (b & XINPUT_GAMEPAD_X)     DoReadKey();
+        if (!discBlocked && (b & XINPUT_GAMEPAD_A))       PairWithRetry();
+        else if (!discBlocked && (b & XINPUT_GAMEPAD_X))  DoReadKey();
         else if (b & XINPUT_GAMEPAD_BACK) {
             // Nothing has been written from the main menu, so no reboot is needed.
             XLaunchNewImage(XLAUNCH_KEYWORD_DEFAULT_APP, 0);

@@ -97,6 +97,11 @@ DVDP_STATUS Odd_SetDriveKeyMethod(const unsigned char key[DVDP_DVD_KEY_SIZE],
 // Read the DVD key currently stored in the console KeyVault.
 DVDP_STATUS Dvd_GetConsoleKey(unsigned char outKey[DVDP_DVD_KEY_SIZE]);
 
+// Check whether a disc is in the drive (TEST UNIT READY). Sets *outDiscPresent to 1 if a disc
+// is loaded or spinning up, 0 if the drive reports no media (including an open tray). Returns
+// a failure status, with *outDiscPresent = 0, if the drive's answer couldn't be interpreted.
+DVDP_STATUS Odd_CheckDisc(int* outDiscPresent);
+
 // Drive-side: read the drive's current key / identity (MODE SENSE page 0x25).
 // Not every drive supports this: some reject it with 0xC0000010 (sense 5/24h, invalid
 // field in CDB). That says nothing about whether the drive can be paired.

@@ -131,10 +131,19 @@ a tool is broken.
   - **Hitachi GDR3120L rev `0047`: bricked.** Before the sense buffer was added, the unlock
     (`BB/30` + 16×`FF`) succeeded, then the set-key write timed out ("SATA: command timed out",
     "reset timed out", `0xC000016B`), and the drive was left unusable.
-  - **Hitachi GDR3120L with the current build: pairing worked** on a number of drives, so the
-    later fixes (most likely the sense buffer) resolved the brick. Docs say "tested, but use
-    caution" for these drives. The ready-wait idea in `HITACHI.md` was never needed or
-    implemented.
+  - **Hitachi GDR3120L with the current build:** rev `0079` paired; rev `0047` failed again with
+    `0xC000016B` on the set-key write (no disc in the drive). Both failures so far are `0047`.
+    Details and the unimplemented ready-wait idea are in `HITACHI.md`.
+- **Never reboot or power off after a failed pairing** (user: it bricks the drive). The failure
+  prompt only offers A = retry; the Guide button is the only other way out. Don't add a reboot
+  option there.
+- **Pass-through errors come back as STATUS_SUCCESS + sense.** With an output buffer, the kernel's
+  `SataCdRomFinishRequestSense` copies 18 sense bytes into it and completes with status 0.
+  `OddIoctl` maps sense (response code 0x70/0x71) back to the NT status the kernel would return
+  (`OddStatusFromSense`, e.g. 2/3A -> `0xC0000013`, 5/xx -> `0xC0000010`). Timeouts still fail
+  with `0xC000016B`: 12 s per command, then a 20 s reset window (`SataChannelTimer`).
+- **Pairing is refused with a disc in the drive.** `Odd_CheckDisc` sends TEST UNIT READY; no
+  media (2/3A) = empty, ready or not-ready = disc. The tool asks the user to eject and re-run.
 - **Debug builds trace each step** (`DVDP_TRACE_ENABLED`, set by `build.bat` in debug): device
   open, every SCSI CDB and status, kernel version, and key properties/read status. Use that output
   instead of guessing which call failed. Key bytes are never printed.

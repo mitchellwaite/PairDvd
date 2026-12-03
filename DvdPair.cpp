@@ -135,6 +135,27 @@ static DVDP_STATUS OddOpen(void** outHandle)
     return st;
 }
 
+// With an output buffer, the kernel completes a command the drive rejected with STATUS_SUCCESS
+// and copies the sense data into that buffer (SataCdRomFinishRequestSense). Turn that sense back
+// into the NT status the kernel would have returned without an output buffer.
+static DVDP_STATUS OddStatusFromSense(const unsigned char sense[18])
+{
+    unsigned char key = sense[2] & 0x0F, asc = sense[12];
+    switch (key) {
+        case 0x0:                                    // no sense
+        case 0x1: return 0;                          // recovered error
+        case 0x2: return asc == 0x3A ? (DVDP_STATUS)0xC0000013L    // no media in device
+                                     : (DVDP_STATUS)0xC00000A3L;   // device not ready
+        case 0x3: return (DVDP_STATUS)0xC000009CL;   // medium error (device data error)
+        case 0x5:
+            if (asc == 0x21) return (DVDP_STATUS)0xC0000015L;      // nonexistent sector
+            if (asc == 0x30) return (DVDP_STATUS)0xC0000014L;      // unrecognized media
+            if (asc == 0x6F) return (DVDP_STATUS)0xC0000156L;
+            return (DVDP_STATUS)0xC0000010L;         // invalid device request
+        default:  return (DVDP_STATUS)0xC0000185L;   // I/O device error
+    }
+}
+
 // --- Synchronous NtDeviceIoControlFile wrapper (recovery sub_92027480) -------
 static DVDP_STATUS OddIoctl(void* handle, ODD_SCSI_REQUEST* req)
 {
@@ -158,6 +179,11 @@ static DVDP_STATUS OddIoctl(void* handle, ODD_SCSI_REQUEST* req)
                req->DataIn ? "from drive" : "to drive", req->DataLength, (unsigned)st);
     DVDP_TRACE("  [trace]   sense %02X key %X ASC %02X ASCQ %02X, returned %lu bytes\n",
                sense[0], sense[2] & 0x0F, sense[12], sense[13], iosb.Information);
+    // Sense data present (fixed-format response code 0x70/0x71): the drive rejected the command.
+    if (DVDP_SUCCESS(st) && (sense[0] & 0x7E) == 0x70) {
+        st = OddStatusFromSense(sense);
+        DVDP_TRACE("  [trace]   drive returned sense -> 0x%08X\n", (unsigned)st);
+    }
     return st;
 }
 
@@ -264,6 +290,31 @@ DVDP_STATUS Odd_ReadDriveKey(unsigned char outKey[DVDP_DVD_KEY_SIZE])
     st = OddReadKeyPage(h, outKey);                   // recovery sub_920D7EB8
     NtClose(h);
     return st;
+}
+
+DVDP_STATUS Odd_CheckDisc(int* outDiscPresent)
+{
+    *outDiscPresent = 0;
+    void* h = 0;
+    DVDP_STATUS st = OddOpen(&h);
+    if (!DVDP_SUCCESS(st))
+        return st;
+
+    // TEST UNIT READY (all-zero CDB, no data). Ready = a disc is loaded; "not ready, medium not
+    // present" (sense 2/3A, 0xC0000013) = no disc. Plain "not ready" means the drive is still
+    // working on a disc (e.g. spinning up), so count that as a disc too.
+    ODD_SCSI_REQUEST req;
+    OddInitRequest(&req, 0, 0, 0);
+    st = OddIoctl(h, &req);
+    NtClose(h);
+
+    if (DVDP_SUCCESS(st) || (unsigned)st == 0xC00000A3u) {
+        *outDiscPresent = 1;
+        return 0;
+    }
+    if ((unsigned)st == 0xC0000013u)
+        return 0;
+    return st;                                        // couldn't tell
 }
 
 //==============================================================================
