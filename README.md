@@ -4,9 +4,7 @@ A text-mode Xbox 360 app that pairs a DVD drive to the console, so drives can be
 
 > [!WARNING]
 > This has been tested on a console with MTK based drives (Samsung, BenQ, LiteOn) and on
-> Hitachi GDR-3120L drives. The GDR-3120L has shown to have both successes and hard brick failures
-> the bricks still need to be investigated. If you experience a brick, exit the app using the guide
-> and retry- do NOT press A to reboot
+> Hitachi GDR-3120L drives. MTK based drives seem to be fine, and Hitachi 78/79 drives seem to be fine, but Hitachi 32 through 59 drives *will brick* if they're running stealth firmware. See the "Hitachi Firmware Safety" section below.
 
 **This only works on consoles with a patched hypervisor that allows access to the DVD key**. A stock hypervisor refuses to hand out the key (`0xC8000002`).
 
@@ -27,7 +25,7 @@ This tool does not change the DVD key, it will only read it from the Keyvault an
 
 | Manufacturer | Model | Firmware revisions | Pairing path |
 |---|---|---|---|
-| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (tested, but use caution; `0059` and `0079` paired, `0047` has failed) |
+| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (See table below for safety ) |
 | Hitachi-LG | DL10N | `0500` `0502` | Asks: OLD or NEW |
 | Samsung | TS-H943A | `ms25` `ms28` | OLD |
 | BenQ | VAD6038 | `6243` `6493` `0442` `0443` | OLD (every revision) |
@@ -38,6 +36,37 @@ This tool does not change the DVD key, it will only read it from the Keyvault an
 - **OLD** is `BB/30` unlock + set key. **NEW** adds an `A5/10` authenticate with the same key.
 - A revision that isn't listed is reported as `UNRECOGNIZED`, and the tool asks for OLD or NEW
   instead of guessing.
+
+## Hitachi firmware safety
+
+The set-key command makes the drive's own firmware erase the flash area that holds the DVD key (`0x4000–0x5FFF`) and write the key back. Stock firmware keeps nothing else there, but "stealth" custom firmware for revisions 0032–0059 does: Xtreme/iXtreme Stealth builds, iXtreme 1.51, and iXtreme LT+ 1.1 and 2.0 put their hiding code at `0x5000` and point the firmware's memcpy at it. Setting the key erases that code, so the drive's next memcpy crashes it.
+
+The table below indicates whether a given firmware revision is safe. If you're not sure whether your Hitachi drive uses custom firmware, *assume 78 and 79 are safe and 32 through 59 as unsafe.*
+
+✅ safe · ❌ bricks the drive · — no release for that revision
+
+| Firmware | 0032 | 0036 | 0040 | 0046 | 0047 | 0058 | 0059 | 0078 | 0079 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Stock | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Xtreme 1.0–1.1 (C4E) | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | — | — |
+| Xtreme 1.2 / 1.2r1 (garyOPA) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| Xtreme 1.3 (garyOPA) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| Xtreme 1.4 (OPA 7-in-1) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| Xtreme 2.0 / 2.1 (OPA 7-in-1) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| Birdy flasher patches (Xtreme 1.2/1.3/2.0, Geremia) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| Media check / F900 patches | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
+| Maximus/garyOPA Xtreme 1.5 / 2.2¹ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Maximus/garyOPA Xtreme 1.5 / 2.2 **Stealth** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | — |
+| Maximus/garyOPA Xtreme 1.6 / 2.3, C4EVA 2.4¹ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Maximus/garyOPA Xtreme 1.6 / 2.3 **Stealth**, C4EVA 2.4 **Stealth** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | — |
+| iXtreme 1.2 (incl. rev2, Sense Fix) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| iXtreme 1.2 **Stealth** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | — |
+| iXtreme 1.4 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| iXtreme 1.4 **Stealth** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | — |
+| iXtreme 1.51 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+| iXtreme LT+ 1.1 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+| iXtreme LT+ 2.0 / 2.0b | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+| iXtreme LT+ 3.0 | — | — | — | — | — | — | — | ✅ | ✅ |
 
 ## Notes
 
