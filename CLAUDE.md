@@ -30,6 +30,11 @@ a tool is broken.
   Xbox 360.
 - **Vendored:** XexTool (`tools`; override with `%XEXTOOL%`). Link the same lib set the flasher
   uses.
+- **`tools/hitachi_fw.py`** (Python 3, not part of the build): inspects and repairs GDR3120L
+  flash images. `info` reports the key slot, boot checksum and any jump into the parameter
+  sector (stealth firmware); `rebuild` writes a key into a dump, restores code from a reference
+  image and outputs the encrypted image for a programmer. `encrypt`/`decrypt` convert between a
+  chip read and a JungleFlasher-style plaintext dump.
 - **ATG framework:** `atg/Common` (override with `%ATG_DIR%`) is git-ignored except
   `AtgConsole.cpp`/`.h` and `AtgResource.cpp`, which differ from stock (the flasher's changes).
   Stock `AtgConsole` has no `Display()` and stock `AtgResource.cpp` can't load `embed:\font`.
@@ -76,6 +81,15 @@ a tool is broken.
     transferred as mode data length + 2 (58 bytes for page `BB`).
   - `BB/30` + 16×`0xFF` = unlock; `BB/30` + key = set key; `A5/10` + key = authenticate; MODE
     SENSE page `0x25` = read current 16-byte drive key/id.
+- **Hitachi GDR3120L: the key write erases the whole parameter sector (`0x4000`–`0x5FFF`).**
+  The drive's own handler (`[fw 0047 @0x90028239]`) erases it and writes back the record,
+  vendor block and key. Stock firmware keeps nothing else there, so stock is safe on every
+  revision. Stealth custom firmware for `0032`–`0059` (Xtreme/iXtreme Stealth builds,
+  iXtreme 1.51, LT+ 1.1/2.0) keeps code at `0x5000` and redirects the firmware's memcpy to it,
+  so the unlock erases it and the drive crashes on its next memcpy. That's the `0047` brick
+  (unlock OK, set-key `0xC000016B`, E64 on the next boot). Every `0078`/`0079` build is safe.
+  The stealth hides itself from memory reads, so the tool can't detect it. Details and the
+  per-firmware results (354 images checked) are in `HITACHI.md` and the README table.
 
 ## Decisions
 
@@ -132,15 +146,22 @@ a tool is broken.
     (`BB/30` + 16×`FF`) succeeded, then the set-key write timed out ("SATA: command timed out",
     "reset timed out", `0xC000016B`), and the drive was left unusable.
   - **Hitachi GDR3120L with the current build:** revs `0059` and `0079` paired; rev `0047` failed again with
-    `0xC000016B` on the set-key write (no disc in the drive). Both failures so far are `0047`.
-    Details are in `HITACHI.md`.
+    `0xC000016B` on the set-key write (no disc in the drive).
+  - **Cause:** stealth custom firmware on the `0047` drives (see Key findings). It matches both
+    failures exactly; the firmware on those drives hasn't been confirmed by a chip read yet.
+  - **Warning before pairing a GDR3120L on `0059` or older** (`ConfirmOldHitachi` in
+    `main.cpp`): X to continue, B to cancel. `0061`, `0078` and `0079` aren't warned. No
+    firmware for `0061` (or `0027`/`0037`) was available to check.
   - **Ready wait before every key write** (`OddWaitReady`): TEST UNIT READY repeated while
     `0xC00000A3`/`0xC0000185`, up to 80 × 250 ms (the kernel's boot loop limits); a timeout or
     never-ready aborts without writing. Added for Hitachi (libxenon had to do the same); not in
-    the recovery. Untested on `0047` so far.
+    the recovery. It doesn't prevent the stealth-firmware brick: that drive has crashed, not
+    stalled.
 - **Never reboot or power off after a failed pairing** (user: it bricks the drive). The failure
   prompt only offers A = retry; the Guide button is the only other way out. Don't add a reboot
-  option there.
+  option there. For the stealth-firmware case the drive is already dead once the unlock has
+  run; the reboot only shows it (E64). Recovery then means reprogramming the flash chip
+  (`HITACHI.md`, `tools/hitachi_fw.py`).
 - **Pass-through errors come back as STATUS_SUCCESS + sense.** With an output buffer, the kernel's
   `SataCdRomFinishRequestSense` copies 18 sense bytes into it and completes with status 0.
   `OddIoctl` maps sense (response code 0x70/0x71) back to the NT status the kernel would return
@@ -170,6 +191,12 @@ a tool is broken.
 - Method: basefile dumped with xorloser `XexTool v6.6 -b` (devkit zero-key), imports named via
   `XexTool -i` + `x360_imports.idc`, disassembled with IDA 9.4 Pro headless
   (`idat.exe -A -S<script>`) and the Hex-Rays PPC decompiler.
+- GDR3120L firmware: JungleFlasher 0.1.96's stock images (`firmware/Stock Firmware/Hitachi
+  (Phat)`) and LT+ builds, plus an archive of older Hitachi releases (Xtreme, iXtreme,
+  Maximus/garyOPA, C4EVA, LT+ 1.1, Birdy patches). The drive CPU is a Panasonic MN103
+  (MN10300); IDA has no module for it, so disassemble with GNU binutils built with
+  `--target=mn10300-elf` (`objdump -D -b binary -m mn10300 --adjust-vma=0x90000000`).
+  `Hendi48/gdr-tools` on GitHub has FirmCrypt, flashsec and a recovery-mode flasher.
 
 ## Conventions
 

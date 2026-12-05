@@ -15,7 +15,7 @@ This tool does not change the DVD key, it will only read it from the Keyvault an
 - **A** — pair drive to this console (writes the console's current KeyVault DVD key into the
   drive; KeyVault untouched). On a DG-16D4S, DG-16D5S, DL10N or unrecognized firmware it asks
   X=OLD / Y=NEW. After a successful pairing the tool only offers "Press A to reboot"; after a
-  failed one it only offers A = retry (no reboot). On a Hitachi GDR3120L with firmware `0047` or
+  failed one it only offers A = retry (no reboot). On a Hitachi GDR3120L with firmware `0059` or
   older it first warns and asks for X to confirm.
 - **X** — read and print the drive's current key. Not every drive supports this: `0xC0000010`
   means the drive rejected the request, not that it can't be paired.

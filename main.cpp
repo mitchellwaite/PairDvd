@@ -141,8 +141,11 @@ static int DiscInDrive()
     return present;
 }
 
-// Hitachi GDR3120L firmware 0047 and older has failed and bricked drives (see HITACHI.md), so
-// make the user confirm with X (not A, so a repeated A press can't confirm it) before pairing.
+// On Hitachi GDR3120L firmware 0059 and older, the key write erases the flash sector where
+// stealth custom firmware (Xtreme/iXtreme Stealth, iXtreme 1.51, LT+ 1.1/2.0) keeps the code
+// its memcpy hook jumps to, which bricks the drive. Stealth hides itself from the console, so
+// it can't be checked from here (see HITACHI.md). Make the user confirm with X (not A, so a
+// repeated A press can't confirm it) before pairing. 0078/0079 builds don't use that sector.
 // Returns nonzero to go ahead.
 static int ConfirmOldHitachi()
 {
@@ -155,11 +158,12 @@ static int ConfirmOldHitachi()
             return 1;                        // not a numeric revision
         rev = rev * 10 + (di.Revision[i] - '0');
     }
-    if (rev > 47)
+    if (rev > 59)
         return 1;
 
     dprintf("WARNING: Hitachi GDR3120L firmware %s.\n", di.Revision);
-    dprintf("Pairing has failed and bricked drives on firmware 0047 and older.\n");
+    dprintf("On firmware 0059 or earlier, pairing bricks the drive if it runs\n");
+    dprintf("stealth custom firmware (iXtreme 1.51, LT+, any Stealth build).\n");
     dprintf("Are you sure you want to continue?\n");
     dprintf("    X = Yes, pair anyway\n");
     dprintf("    B = Cancel\n");
