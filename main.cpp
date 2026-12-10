@@ -13,6 +13,7 @@
 #include "OutputConsole.h"
 
 #include "DvdPair.h"   // C-linkage API
+#include <string.h>
 
 extern "C" VOID HalReturnToFirmware(DWORD mode);
 #define HalReturnToFirmwareReboot 1
@@ -120,64 +121,233 @@ static void WaitAllReleased()
     }
 }
 
-static void ReportPairStatus(DVDP_STATUS st)
+// The drive's answer to the last command that failed, so errors show up without tracing.
+static void PrintDriveError()
 {
-    if (st >= 0)
-        dprintf("  OK (0x%08X)\n", (unsigned)st);
+    DVDP_DRIVE_ERROR e;
+    Odd_GetLastError(&e);
+    if (!e.Valid)
+        return;
+    if (e.Step)
+        dprintf("  Drive error 0x%08X in %s:\n", (unsigned)e.Status, e.Step);
     else
-        dprintf("  FAILED (0x%08X)\n", (unsigned)st);
+        dprintf("  Drive error 0x%08X:\n", (unsigned)e.Status);
+    dprintf("    CDB %02X %02X %02X %02X %02X %02X, ", e.Cdb[0], e.Cdb[1], e.Cdb[2], e.Cdb[3],
+            e.Cdb[4], e.Cdb[5]);
+    if (e.HasSense)
+        dprintf("sense %X/%02X/%02X\n", e.SenseKey, e.Asc, e.Ascq);
+    else
+        dprintf("no sense data\n");
 }
 
-// Returns nonzero (and tells the user to eject it) if a disc is in the drive. A disc can leave
-// the drive busy or running disc-specific code, so pairing only runs with the drive empty.
-static int DiscInDrive()
+static void ReportPairStatus(DVDP_STATUS st)
+{
+    if (st >= 0) {
+        dprintf("  OK (0x%08X)\n", (unsigned)st);
+    } else {
+        dprintf("  FAILED (0x%08X)\n", (unsigned)st);
+        PrintDriveError();
+    }
+}
+
+// Returns nonzero if a disc is in the drive. A disc can leave the drive busy or running
+// disc-specific code, so the firmware check and pairing only run with the drive empty.
+static int DiscPresent()
 {
     int present = 0;
+    Odd_ClearLastError();
     DVDP_STATUS st = Odd_CheckDisc(&present);
-    if (st < 0)
+    if (st < 0) {
         dprintf("Couldn't check for a disc in the drive (0x%08X).\n", (unsigned)st);
-    if (present)
-        dprintf("A disc is in the drive. Eject the disc, then re-run this program.\n");
+        PrintDriveError();
+    }
     return present;
 }
 
-// On Hitachi GDR3120L firmware 0059 and older, the key write erases the flash sector where
-// stealth custom firmware (Xtreme/iXtreme Stealth, iXtreme 1.51, LT+ 1.1/2.0) keeps the code
-// its memcpy hook jumps to, which bricks the drive. Stealth hides itself from the console, so
-// it can't be checked from here (see HITACHI.md). Make the user confirm with X (not A, so a
-// repeated A press can't confirm it) before pairing. 0078/0079 builds don't use that sector.
-// Returns nonzero to go ahead.
-static int ConfirmOldHitachi()
+static void PrintEjectDisc()
 {
-    DVD_DRIVE_INFO di;
-    if (Odd_DetectDrive(&di) < 0 || di.Family != DVD_FAMILY_HITACHI)
-        return 1;
-    int rev = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (di.Revision[i] < '0' || di.Revision[i] > '9')
-            return 1;                        // not a numeric revision
-        rev = rev * 10 + (di.Revision[i] - '0');
-    }
-    if (rev > 59)
-        return 1;
+    dprintf("A disc is in the drive. Eject the disc, then re-run this program.\n");
+}
 
-    dprintf("WARNING: Hitachi GDR3120L firmware %s.\n", di.Revision);
-    dprintf("On firmware 0059 or earlier, pairing bricks the drive if it runs\n");
-    dprintf("stealth custom firmware (iXtreme 1.51, LT+, any Stealth build).\n");
-    dprintf("Are you sure you want to continue?\n");
-    dprintf("    X = Yes, pair anyway\n");
-    dprintf("    B = Cancel\n");
-    WaitAllReleased();
-    for (;;) {
-        WORD b = PollButtons();
-        if (b & XINPUT_GAMEPAD_X) { WaitAllReleased(); return 1; }
-        if (b & XINPUT_GAMEPAD_B) { dprintf("  Cancelled.\n"); WaitAllReleased(); return 0; }
-        Sleep(16);
+// DiscPresent, and tells the user to eject the disc.
+static int DiscInDrive()
+{
+    int present = DiscPresent();
+    if (present)
+        PrintEjectDisc();
+    return present;
+}
+
+// After a failed 0079 check: the byte order the 79 Unlock routine had on the disc, where the play
+// got to, and the drive's answer to each command from Mode B to the unlock-flag test, so it can be
+// diagnosed without a trace build. Three commands to a line, to keep the main screen from
+// scrolling: "E7-30" Mode B, "55-10" enable execute, "55" a bare MODE SELECT, "E7-3B07" run the
+// buffer; "ok" is good status, x/xx/xx the sense key/ASC/ASCQ, else the NT status.
+static void PrintUnlockLog(const HITACHI_FW_CHECK* c)
+{
+    if (c->CdOrder == HITACHI_CD_ORDER_DISC)
+        dprintf("  79 CD: routine as on the disc\n");
+    else if (c->CdOrder == HITACHI_CD_ORDER_SWAPPED)
+        dprintf("  79 CD: routine found only BYTE-SWAPPED\n");
+    if (c->PlayRead)
+        dprintf("  79 CD played to sector %lu, audio status %02X\n", c->PlayedTo,
+                (unsigned)c->AudioStatus);
+    if (c->FillRead)
+        dprintf("  79 CD read: %d of %d sectors run into the routine\n", c->FillRunnable,
+                c->FillRead);
+    DVDP_CMD_LOG_ENTRY log[DVDP_CMD_LOG_MAX];
+    int n = Odd_GetUnlockLog(log, DVDP_CMD_LOG_MAX);
+    for (int i = 0; i < n; ++i) {
+        const DVDP_CMD_LOG_ENTRY* e = &log[i];
+        dprintf("  ");
+        if (e->Cdb[0] == 0xE7 && e->Cdb[4] == 0x3B)
+            dprintf("E7-3B%02X", e->Cdb[5]);
+        else if (e->Cdb[0] == 0xE7)
+            dprintf("E7-%02X", e->Cdb[4]);
+        else if (e->Cdb[0] == 0x55 && e->Cdb[1] == 0x10)
+            dprintf("55-10");
+        else
+            dprintf("%02X", e->Cdb[0]);
+        if (e->HasSense)
+            dprintf(":%X/%02X/%02X", e->SenseKey, e->Asc, e->Ascq);
+        else if (e->Status >= 0)
+            dprintf(":ok");
+        else
+            dprintf(":%08X", (unsigned)e->Status);
+        if (i % 3 == 2 || i == n - 1)
+            dprintf("\n");
     }
 }
 
-// Run a pairing attempt; if it defers to the user, let them pick the method.
-// Returns nonzero once an attempt has run (its result in *outStatus), 0 if cancelled.
+// The "Firmware:" line for a Hitachi GDR3120L the firmware check covers, and why pairing isn't
+// offered if it isn't. Returns c->PairAllowed.
+static int PrintFirmwareCheck(const HITACHI_FW_CHECK* c)
+{
+    switch (c->Result) {
+        case HITACHI_FW_STOCK:
+            dprintf("Firmware: STOCK\n");
+            break;
+        case HITACHI_FW_CUSTOM:
+            dprintf("Firmware: CUSTOM\n");
+            break;
+        case HITACHI_FW_BAD_CHECKSUM:
+            dprintf("Firmware: STOCK, checksum WRONG\n");
+            dprintf("  word 0x%08lX, sum 0x%08lX\n", c->ChecksumWord, c->ChecksumSum);
+            break;
+        default:
+            dprintf("Firmware: check FAILED (0x%08X)\n", (unsigned)c->Status);
+            dprintf("  Step: %s\n", c->FailedStep);
+            PrintDriveError();
+            PrintUnlockLog(c);
+            break;
+    }
+    if (c->PairAllowed) {
+        if (c->Result == HITACHI_FW_CUSTOM)
+            dprintf("Pairing is safe with every known %s firmware.\n", c->Group);
+        return 1;
+    }
+    if (c->KeyWriteRisk && c->Result == HITACHI_FW_CUSTOM) {
+        // The user's wording, wrapped by hand: the console breaks long lines mid-word.
+        dprintf("Custom firmware detected on Hitachi affected by the ixtreme\n");
+        dprintf("set key bug. Please restore to stock firmware before\n");
+        dprintf("attempting to use PairDvd\n");
+    } else if (c->KeyWriteRisk && c->Result == HITACHI_FW_BAD_CHECKSUM) {
+        dprintf("Use JungleFlasher's Fix Checksum before pairing this drive.\n");
+    } else if (c->KeyWriteRisk && c->Result == HITACHI_FW_READ_FAILED) {
+        dprintf("Pairing needs a successful firmware check. No key was\n");
+        dprintf("written, so turning the console off and on is safe.\n");
+    } else {
+        dprintf("The drive didn't leave execute mode. No key was written,\n");
+        dprintf("so turn the console off and on and try again.\n");
+    }
+    return 0;
+}
+
+// The main screen's drive report. On a Hitachi GDR3120L 0032-0059, 0078 or 0079 it first reads
+// the drive's flash (Odd_CheckHitachiFirmware, as JungleFlasher does) and reports stock or custom
+// firmware. On 0032-0059 the key write erases flash 0x4000-0x5FFF, which bricks drives running
+// stealth custom firmware (it keeps code at 0x5000), so pairing is only offered on stock firmware
+// with a correct checksum. On 0078/0079 the key write is safe with every known build, so the
+// result is only reported. 0079 isn't checked (HIT_79_UNLOCK in DvdPair.cpp is off): it shows as
+// known-good and pairs like any other safe drive. With the switch on, it's read only with
+// JungleFlasher's "79 Unlock" audio CD in the drive (the needsDisc branches below), which unlocks
+// it; the check then ejects the CD. JungleFlasher doesn't support 0027/0037/0061. Sets *outDiscIn
+// if a disc is (still) in the drive. Returns nonzero to offer pairing.
+static int ShowDrive(int* outDiscIn)
+{
+    *outDiscIn = 0;
+    DVD_DRIVE_INFO di;
+    Odd_ClearLastError();
+    DVDP_STATUS st = Odd_DetectDrive(&di);
+    if (st < 0) {
+        dprintf("No DVD drive detected (0x%08X).\n", (unsigned)st);
+        PrintDriveError();
+        return 0;
+    }
+    int discIn = DiscPresent();
+    int checkApplies = Odd_HitachiCheckApplies(&di);
+    int needsDisc = Odd_HitachiCheckNeedsDisc(&di);
+    int discKind = HITACHI_DISC_NOT_AUDIO;
+    DVDP_STATUS discSt = 0;
+    if (needsDisc && discIn) {
+        dprintf("Looking for the 79 Unlock CD, please wait...\n");
+        Odd_ClearLastError();
+        discSt = Odd_CheckHitachiUnlockDisc(&discKind);
+    }
+    int runCheck = checkApplies && (needsDisc ? discKind == HITACHI_DISC_79_UNLOCK : !discIn);
+    HITACHI_FW_CHECK c;
+    if (runCheck) {
+        if (needsDisc)
+            dprintf("Found it. Unlocking the drive and reading its firmware...\n");
+        else
+            dprintf("Reading the drive's firmware, please wait...\n");
+        Odd_ClearLastError();
+        Odd_CheckHitachiFirmware(&di, &c);
+    }
+
+    dprintf("Drive : %s %s rev %s\n", di.Vendor, di.Product, di.Revision);
+    dprintf("Family: %s\n", FamilyName(di.Family));
+    int canPair = !discIn;
+    if (runCheck) {
+        canPair = PrintFirmwareCheck(&c);
+    } else if (needsDisc && discSt < 0) {
+        dprintf("Firmware: not checked (couldn't read the disc)\n");
+        PrintDriveError();
+    } else if (needsDisc && discIn) {
+        dprintf("Firmware: not checked (disc isn't the 79 Unlock CD)\n");
+    } else if (needsDisc) {
+        dprintf("Firmware: known-good (not checked: no 79 Unlock CD)\n");
+        dprintf("  To check it, re-run with the 79 Unlock CD in the drive.\n");
+    } else if (checkApplies) {
+        dprintf("Firmware: not checked (disc in drive)\n");
+    } else {
+        dprintf("Firmware: %s\n", di.KnownFirmware ? "known-good" : "UNRECOGNIZED");
+    }
+    if (di.AskMethod) {
+        dprintf("Caution for slim DVD drives:\n");
+        dprintf("- LTU2 drives use the 'old' pairing method\n");
+        dprintf("- pairing may fail if the drive has a locked flash.\n");
+        dprintf("- drive auth may fail after pairing if an fcrt is in use\n");
+    }
+    if (runCheck && needsDisc) {
+        // The check ejects the CD once the unlock is confirmed, so it's still in if the unlock or
+        // a step before it failed.
+        // Asked after the report, since DiscPresent clears the drive error the report printed.
+        discIn = DiscPresent();
+        if (!discIn)
+            dprintf("Take the 79 Unlock CD out and close the tray before pairing.\n");
+        canPair = canPair && !discIn;
+    }
+    if (discIn)
+        PrintEjectDisc();
+    *outDiscIn = discIn;
+    return canPair;
+}
+
+// Run a pairing attempt; if it defers to the user, let them pick the method. A covered Hitachi
+// was checked on the main screen, and
+// DvdPair_PairConnectedDrive refuses it unless that check allowed pairing. Returns nonzero once an attempt has run (its result in *outStatus), 0 if
+// cancelled.
 static int DoPair(DVDP_STATUS* outStatus)
 {
     dprintf("\n");
@@ -185,9 +355,8 @@ static int DoPair(DVDP_STATUS* outStatus)
         WaitAllReleased();
         return 0;
     }
-    if (!ConfirmOldHitachi())
-        return 0;
     dprintf("Pairing drive to this console (KeyVault key -> drive)...\n");
+    Odd_ClearLastError();
     DVDP_STATUS st = DvdPair_PairConnectedDrive(DVDP_ODD_AUTO);
 
     int chooseMethod = ((unsigned)st == (unsigned)DVDP_STATUS_CHOOSE_METHOD);
@@ -200,6 +369,7 @@ static int DoPair(DVDP_STATUS* outStatus)
         dprintf("    Y = NEW path (+ A5/10 authenticate)\n");
         dprintf("    B = cancel\n");
         WaitAllReleased();
+        Odd_ClearLastError();
         for (;;) {
             WORD b = PollButtons();
             if (b & XINPUT_GAMEPAD_X) {
@@ -213,6 +383,13 @@ static int DoPair(DVDP_STATUS* outStatus)
             if (b & XINPUT_GAMEPAD_B) { dprintf("  Cancelled.\n"); WaitAllReleased(); return 0; }
             Sleep(16);
         }
+    }
+    if ((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_UNVERIFIED) {
+        // Only if the drive answers INQUIRY differently after the check. Nothing was written.
+        dprintf("  Refused: this drive hasn't passed the Hitachi firmware check.\n");
+        dprintf("  Nothing was written.\n");
+        WaitAllReleased();
+        return 0;
     }
     ReportPairStatus(st);
     WaitAllReleased();
@@ -263,31 +440,38 @@ static void DoReadKey()
 {
     unsigned char key[DVDP_DVD_KEY_SIZE];
     dprintf("\nReading current drive key...\n");
+    Odd_ClearLastError();
     DVDP_STATUS st = Odd_ReadDriveKey(key);
-    if (st < 0) { dprintf("  FAILED (0x%08X)\n", (unsigned)st); WaitAllReleased(); return; }
+    if (st < 0) {
+        dprintf("  FAILED (0x%08X)\n", (unsigned)st);
+        PrintDriveError();
+        WaitAllReleased();
+        return;
+    }
     dprintf("  Drive key: ");
     for (int i = 0; i < DVDP_DVD_KEY_SIZE; ++i) dprintf("%02X", key[i]);
     dprintf("\n");
     WaitAllReleased();
 }
 
-static void ShowDrive()
+// The main screen's "DVD key:" line, the last line of the drive report: the console's KeyVault
+// DVD key (index 0x1A), read the way pairing reads it. Read after CheckKernel, which patches a
+// devkit's HvxKeysGetKey. A stock hypervisor refuses it (0xC8000002), and pairing can't work
+// without it, so the main screen only offers pairing if this returns nonzero.
+static int ShowConsoleKey()
 {
-    DVD_DRIVE_INFO di;
-    DVDP_STATUS st = Odd_DetectDrive(&di);
+    unsigned char key[DVDP_DVD_KEY_SIZE];
+    DVDP_STATUS st = Dvd_GetConsoleKey(key);
     if (st < 0) {
-        dprintf("No DVD drive detected (0x%08X).\n", (unsigned)st);
-        return;
+        dprintf("DVD key: NOT READABLE (0x%08X)\n", (unsigned)st);
+        dprintf("  Pairing needs the console's DVD key, and this\n");
+        dprintf("  hypervisor won't give it out. Pairing is off.\n");
+        return 0;
     }
-    dprintf("Drive : %s %s rev %s\n", di.Vendor, di.Product, di.Revision);
-    dprintf("Family: %s\n", FamilyName(di.Family));
-    dprintf("Firmware: %s\n", di.KnownFirmware ? "known-good" : "UNRECOGNIZED");
-    if (di.AskMethod) {
-        dprintf("Caution for slim DVD drives:\n");
-        dprintf("- LTU2 drives use the 'old' pairing method\n");
-        dprintf("- pairing may fail if the drive has a locked flash.\n");
-        dprintf("- drive auth may fail after pairing if an fcrt is in use\n");
-    }
+    dprintf("DVD key: ");
+    for (int i = 0; i < DVDP_DVD_KEY_SIZE; ++i) dprintf("%02X", key[i]);
+    dprintf("\n");
+    return 1;
 }
 
 VOID __cdecl main()
@@ -297,18 +481,20 @@ VOID __cdecl main()
     dprintf("Xbox 360 DVD Drive Pairing Tool\n");
     dprintf("--------------------------------------------------------------\n");
     CheckKernel();
-    ShowDrive();
-    int discBlocked = DiscInDrive();
+    int discBlocked;
+    int canPair = ShowDrive(&discBlocked);
+    int haveKey = ShowConsoleKey();            // read even when the drive report refuses pairing
+    canPair = canPair && haveKey;
     dprintf("--------------------------------------------------------------\n");
-    if (!discBlocked) {
+    if (canPair)
         dprintf("A = Pair drive to this console (KeyVault key -> drive)\n");
-        dprintf("X = Read current drive key\n");
-    }
     dprintf("BACK = Exit to dashboard\n");
 
+    // X (read the drive's key, MODE SENSE page 0x25) still works but isn't listed: the drives
+    // tested so far reject it. Kept for testing a drive that supports it.
     for (;;) {
         WORD b = PollButtons();
-        if (!discBlocked && (b & XINPUT_GAMEPAD_A))       PairWithRetry();
+        if (canPair && (b & XINPUT_GAMEPAD_A))            PairWithRetry();
         else if (!discBlocked && (b & XINPUT_GAMEPAD_X))  DoReadKey();
         else if (b & XINPUT_GAMEPAD_BACK) {
             // Nothing has been written from the main menu, so no reboot is needed.

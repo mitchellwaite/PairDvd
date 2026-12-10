@@ -12,6 +12,7 @@ rem                Common\Release_LTCG\AtgFramework.lib).
 rem    - XEXTOOL : xorloser XexTool.exe (default: vendored tools\XexTool.exe).
 rem  Usage:  build.bat          debug build: unoptimized, with a .pdb
 rem          build.bat release  optimized, no symbols
+rem  Set DVDP_TRACE=1 first to trace every drive command (either configuration).
 rem ==========================================================================
 setlocal enableextensions
 pushd "%~dp0"
@@ -40,14 +41,18 @@ set "DEFS=/DNDEBUG /D_XBOX /DXBOX /D_XBOX_CRT_DEPRECATE_INSECURE"
 set "INCS=/I"%ATG_DIR%\Common" /I."
 rem Debug only changes how our code is built. NDEBUG and /LTCG stay on so it still links
 rem against the release libs (the prebuilt LTCG AtgFramework.lib and the SDK's).
-rem DVDP_TRACE_ENABLED prints each pairing step and its status.
-set "CLCONFIG=/Zi /Od /DDVDP_TRACE_ENABLED /Fd"%OUTDIR%\%NAME%_cl.pdb""
+set "CLCONFIG=/Zi /Od /Fd"%OUTDIR%\%NAME%_cl.pdb""
 set "LINKCONFIG=/DEBUG /PDB:"%OUTDIR%\%NAME%.pdb" /OPT:REF /OPT:NOICF"
 if /i "%~1"=="release" (
   set "CLCONFIG=/O2 /GL"
   set "LINKCONFIG=/RELEASE /OPT:REF /OPT:ICF"
 )
-set "CLFLAGS=/nologo /c %CLCONFIG% /EHsc /GF /Gy %DEFS% %INCS%"
+rem DVDP_TRACE=1 defines DVDP_TRACE_ENABLED: every drive command (CDB, status, sense), the
+rem kernel version and the DVD key's properties. Off by default; failures still show the
+rem drive's error without it.
+set "TRACEDEF="
+if "%DVDP_TRACE%"=="1" set "TRACEDEF=/DDVDP_TRACE_ENABLED"
+set "CLFLAGS=/nologo /c %CLCONFIG% %TRACEDEF% /EHsc /GF /Gy %DEFS% %INCS%"
 
 echo [1/4] Compiling...
 cl %CLFLAGS% /Fo"%OUTDIR%\main.obj"          main.cpp          || goto :fail

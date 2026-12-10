@@ -15,8 +15,9 @@ firmware for `0078`/`0079`, is safe. The per-firmware table is in [README.md](RE
 Both failures are on `0047`. A failure like this needs stealth firmware on the drive. Stock
 `0047` handles the key write exactly like stock `0059` (see "Why `0059` and `0079` paired").
 The firmware on the two failed drives hasn't been confirmed yet: that needs a read of the
-flash chip. The tool warns before pairing a GDR3120L on `0059` or older and asks for X to
-confirm; it can't check for stealth firmware itself.
+flash chip. On a GDR3120L on `0032`–`0059` the tool now reads the drive's flash the way
+JungleFlasher does, on its main screen, and won't pair anything but stock firmware (see
+"Detecting custom firmware"). It reads `0078` the same way, but only to report what it finds.
 
 ## What the drive does with `BB/30`
 
@@ -65,7 +66,8 @@ including the key write's own copy helpers.
 The memcpy hook is also the stealth feature. When firmware code copies from flash,
 `0x5000`–`0x5FFF` reads back blank and every patched spot reads back as stock. A check run
 from the console through the drive's own memory reads will see stock firmware. A JungleFlasher
-dump on a PC reads the flash with its own uploaded code and sees the real contents. The stealth
+dump on a PC reads the flash with its own uploaded code and sees the real contents, and that's
+what the tool's check does from the console. The stealth
 flashers write the sector at `0x90005000` explicitly; the non-stealth ones never do.
 
 **Affected builds** (every build checked from each release, `0032`–`0059`): Maximus/garyOPA
@@ -191,10 +193,147 @@ unlock and set-key, so this is the tool's own addition (`OddWaitReady` in `DvdPa
 - Any other answer, including "no media" (`0xC0000013`), counts as ready.
 - If the drive never becomes ready, or the check itself times out (`0xC000016B`/`0xC00000B5`), the
   write isn't sent and pairing fails, so the retry prompt appears.
-- Debug builds trace each check and how many waits it took.
+- A failed wait shows the drive's last answer to TEST UNIT READY, like any other drive error.
+  Trace builds (`DVDP_TRACE=1`) also show how many waits it took.
 
 This doesn't prevent the stealth-firmware brick: the drive crashes because the unlock erased its
 code, not because it was busy.
+
+## Detecting custom firmware (implemented)
+
+`Odd_CheckHitachiFirmware` in `DvdPair.cpp` reads the flash with JungleFlasher 0.1.96's default
+"Ram Upload" method (`Form1.method_396`, plus the `method_383` unlock), byte for byte. The
+drive-side code and the stock hashes are in `HitachiBlobs.h`. `main.cpp` runs it once, on the
+main screen, before the menu ("Reading the drive's firmware, please wait..."), and prints the
+verdict as the `Firmware:` line (`STOCK` or `CUSTOM`). On `0032`–`0059` "A = Pair" is only
+offered on stock firmware with a correct checksum; on custom firmware the tool prints "Custom
+firmware detected on Hitachi affected by the ixtreme set key bug. Please restore to stock
+firmware before attempting to use PairDvd" and offers only BACK.
+
+**Covered:** JungleFlasher's groups `0032`/`0040`, `0036`, `0046`/`0047` and `0058`/`0059`, and
+`0078`. `0079` is left out until its unlock works on the 360 (below). `0027`, `0037` and `0061`
+are left out because JungleFlasher doesn't support them and no custom firmware is known.
+
+**`0078` and `0079`.** JungleFlasher reads both with one routine (its "79 / 78" group,
+`struct45_0`, `kHitRead79` here). All eight stock builds share that routine's RAM variables. Their
+firmware differs from `0032`–`0059` in two ways, the same in all four builds of each revision:
+
+- `E7 'HIT' 01`, `02`, `03` (RAM read/write) and `CC` (RAM poke) go to an error stub
+  (`orig79-4b00` dispatcher `@0x9002573E`, stubs `@0x90025823` and `@0x90025A4C`, sense `5/81`).
+  That's why JungleFlasher's Classic Ram Peek skips them. LT+ 2.0/3.0 keeps the stubs.
+- `0079`'s `3B 06` handler (`@0x90029FE0`) and upload handler (`@0x900267A1`) test bit `0x10` of
+  `0x5BD`. Nothing in the firmware sets it, and the poke that sets the `0047`/`0059` flag is
+  disabled, so only code read from a disc can: JungleFlasher's "79 Unlock" (enable execute, then
+  `3B 07` runs the audio CD's data from the buffer at `0x80000000`). `0078` has no such test.
+
+So `0078` reads like `0032`–`0058` (Mode B, then upload and run), and `0079` can only be read
+after code from a disc has set the flag. The 21256 kernel has the same limit: for XGD3 discs on
+`0078`/`0079` (`SataCdRomActivateHCDFRuntimePatch`) it reads its patch from the disc
+(`SataCdRomHLDSDirectRead`), enables execute and jumps to RAM. Before that it sends `E7 'HIT' 01`
+and treats a success as modified firmware ("HLDS Read did not fail, indicating firmware
+mismatch"). That doesn't catch LT+, which keeps the stub.
+
+**`0079` isn't checked.** The unlock never worked on the 360: eight hardware runs with
+JungleFlasher's 79 Unlock CD, first with JungleFlasher's own sequence (play, pause, eject, enable
+execute, run the buffer), then with changes. It's switched off (`HIT_79_UNLOCK 0` in
+`DvdPair.cpp`), so a `0079` shows as known-good and pairs like any other safe drive. The CD, the
+drive's buffer, the run log and what to try next are in
+[`HITACHI_79_UNLOCK.md`](HITACHI_79_UNLOCK.md).
+
+The key write is safe on every known `0078`/`0079` build, so on `0078` the check only reports:
+pairing stays offered on custom firmware, a wrong checksum or a failed read. Real stock drives
+match JungleFlasher's images: two factory `0079` dumps hash the same as `orig79-4b00`, with the
+checksum word set. `0078` and `0079` have four stock builds each (`origNN-4b00`, `-4c30`,
+`-4d20`, `-4e10`), so the check has four hashes for each.
+
+**Sequence** (all through the pass-through IOCTL; CDBs are 12 bytes):
+
+1. Wait for the drive to be ready (`OddWaitReady`).
+2. `E7 'HIT' 30 90 90 D0 01`: enable all commands ("Mode B"). The same CDB as JungleFlasher's
+   "Send Mode-B" and the 21256 kernel's `SataCdRomHLDSEnableAllCommands`.
+3. `0046`/`0047`, `0058`/`0059` only: poke the 12-byte unlock routine to RAM `0x80000000`
+   (`E7 'HIT' CC <byte> 00 00 <address>`), "enable execute" (`55 10`, 8-byte header
+   `00 06 00…`), and run it (`55 10 00 'H' 'L' 00 01 00 00 00 00 01`). It sets bit `0x10` of
+   `0x5A5` (`0x5A9` on `0058`/`0059`). Only `0047` and `0059` check that bit, in the `3B 06`
+   handler and the upload handler (`orig47 @0x9002A5A1/@0x90026FCC`).
+4. For each 1 KB of `0x5000`–`0x3E7FF`: upload the read routine (`E7 'HIT' 3B 06`, 384 bytes the
+   first time, then only its first 20 bytes, which hold the chunk size at `+2` and the address
+   `0x91000000 + offset` at `+11`; the last two bytes sent are `0x10000` minus the byte sum, LE),
+   then run it (`E7 'HIT' 3B 07 … 01`), which returns the chunk. The routine reads through the
+   `0x91000000` window, which the stealth hook doesn't intercept, and returns plaintext. `0x0000`–
+   `0x4FFF`, including the key, is never read.
+5. "Disable execute" (bare `55`, no data), then read RAM `0x590`–`0x5AF` with `E7 'HIT' 01`.
+   On `0078`/`0079`, which have no RAM read, the bare `55` is sent again instead (up to three times):
+   outside execute mode the firmware takes it as an empty parameter list and returns good status
+   (`orig78-4b00 @0x90025D0C`, `@0x90025D76`); in execute mode the upload handler clears the flag
+   and returns error `0x0B` (`@0x900267B5`), sense `5/26/00` (table `@0x9003C270`). Good status
+   means execute mode is off. This confirmation is the tool's own step, not JungleFlasher's.
+
+JungleFlasher ignores the drive's status on the pokes, enable/disable execute and the `HL` jump,
+and so does the tool, but it reads the flags back to see what happened. `3B 06`, `3B 07`, `E7 30`
+and the RAM read must succeed. A failed step is reported with the drive's error (status, CDB,
+sense), not the error from the cleanup after it. Trace builds (`DVDP_TRACE=1`) show only the
+commands that fail during the read.
+
+**Execute mode.** `3B 06` sets bit `0x08` of a RAM flag (`0x59A` on `0032`/`0040`, `0x596` on
+`0036`, `0x59E` on `0046`/`0047`, `0x5A2` on `0058`/`0059`), and while it's set, every MODE SELECT
+goes to the upload handler instead of the normal one, so a `BB/30` key write would fail. The
+upload handler clears the bit when CDB bytes 3–4 aren't `HL` (`bclr`: `orig32 @0x90026C7D`,
+`orig40 @0x90026F99`, `orig36 @0x90026AB7`, `orig46 @0x90026FE5`, `orig47 @0x90026FF4`,
+`orig58 @0x90027256`, `orig59 @0x90027265`, `orig78-4b00 @0x900267BA`; the flag is `0x5B6` on
+`0078`/`0079`) and reports error `0x0B` either way. On `0047`/`0059`
+it does that only once the unlock bit is set. The tool requires the bit to read back clear before
+it allows pairing.
+
+**Mode B stays on.** Nothing turns it off again. In stock `0047` the flag is written only by the
+`E7 30` handler and cleared only in the firmware's power-on init (`0x90006662`, reached only from
+the entry point at `0x90006041`). The kernel has no disable command either: its HLDS helpers are
+enable-all-commands, enable-flash-exe, direct read, `E7` RAM read/write and jump-to-RAM, and it
+leaves `0078`/`0079` drives in this mode after every XGD3 disc. The `BB` handler doesn't test the
+Mode B flags. **Still to test on hardware:** that the key write works with the drive in Mode B.
+
+**Classification**, in order. Stealth and other custom firmware aren't told apart: PairDvd
+doesn't pair any custom firmware.
+
+| Result | Condition | Pairs on `0032`–`0059`? | Pairs on `0078`/`0079`? |
+|---|---|---|---|
+| Custom | SHA-1 of `0x6000`–`0x3E7FB` differs from JungleFlasher's stock image(s) for the revision, or anything but `0x74`/`0xFF` in `0x5000`–`0x5FFF` | no | yes |
+| Bad checksum | stock code, but the checksum word is `0` (check disabled) or the sum isn't `0` | no | yes |
+| Stock | stock code, word set and the sum is `0` | yes | yes |
+
+Either way, pairing also needs execute mode confirmed off (on `0078`/`0079`, a failed read that
+never got as far as Mode B is fine too: nothing in the drive changed).
+
+Stealth firmware always lands in Custom: its memcpy hook changes the main code, and its own code
+sits at `0x5000`.
+
+JungleFlasher's `origNN.bin` images are templates with the word zeroed; it writes the word when it
+restores a drive ("Checksum should be set for a full restore"). Their code is factory code:
+`orig46` hashes the same as a factory `0046` dump whose word adds up. JungleFlasher treats a zero
+word ("Master Checksum") as a modded drive and also warns about non-stock code with the word set,
+so the checksum alone doesn't prove stock, hence the hash.
+
+**Tested off-console:** `DvdPair.cpp` compiled on a PC against a fake drive that decodes these
+commands (checksums, parameter fields, unlock gate, execute flag) and serves real images. All
+LT+ 2.0 builds for `0032`–`0059` and the stealth `0047` dump are refused as custom, JungleFlasher's
+templates as a bad checksum, a factory `0046` dump and restored images pair, and modified code is
+refused whether or not its checksum was fixed. A failed unlock, Mode B, or read, a timeout, or
+execute mode that doesn't clear all refuse without a key write. A rejected unlock or key write
+is reported with its step (`unlock (BB/30 + FF)`, `set key (BB/30)`) and the drive's sense.
+Rerun after adding `0078` (36 cases): the four stock builds with the word set read as stock,
+JungleFlasher's templates as a bad checksum, all LT+ 2.0/3.0 builds as custom, and all of them
+pair; `E7 'HIT' 01` is never sent to `0078`; a stuck execute mode or a timeout mid-read refuses the
+key write; a rejected upload or Mode B still pairs. Every `0032`–`0059` case still gives the
+same result. Rerun after adding `0079` (54 cases), with the fake drive serving the real 79 Unlock
+CD image and modelling `0079`'s gate (no upload and no way out of execute mode until the CD's
+code has run): with the CD in, the four stock builds and a factory dump read as stock, the LT+
+3.0 builds and a custom dump as custom, a template as a bad checksum, and all pair; the CD is
+recognised in either byte order and ends up ejected. Another audio CD or a data disc is never
+played or run and leaves the drive unchecked; without a disc a `0079` pairs unchecked as before.
+An unlock that doesn't take leaves execute mode on and refuses the key write; a rejected eject
+or Mode B stops before execute mode and still pairs. `E7 'HIT' 01` is never sent to `0079`.
+(The fake drive modelled the ring and `55 10` wrongly; on hardware the `0079` unlock failed, and
+it's now off: `HITACHI_79_UNLOCK.md`.)
 
 ## Earlier theories (ruled out)
 
@@ -209,12 +348,14 @@ code, not because it was busy.
 
 Before pairing a GDR3120L:
 
-1. **`0032`–`0059`:** dump the firmware with JungleFlasher on a PC and check it for stealth
-   firmware (`tools/hitachi_fw.py info` reports a `param code` hook). Don't pair a drive running
-   stealth firmware. If the firmware can't be checked, treat the drive as unsafe.
-2. **`0078`/`0079`:** safe with stock and every known custom firmware.
-3. **No disc in the drive** (the tool checks this). Use a debug build and record every
-   `SCSI CDB` and `sense` line.
+1. **`0032`–`0059` and `0078`:** the tool checks the firmware on its main screen, before A is
+   offered. Record the `Firmware:` line and anything under it. For a first test of the check, a
+   drive with a known JungleFlasher dump is best (`tools/hitachi_fw.py info` on the dump should
+   agree).
+2. **`0078`/`0079`:** safe with stock and every known custom firmware. `0078` is checked (report
+   only); `0079` isn't (`HITACHI_79_UNLOCK.md`).
+3. **No disc in the drive** when pairing (the tool checks this). Record any `Drive error` lines. For every
+   command, build with `DVDP_TRACE=1` and record every `SCSI CDB` and `sense` line.
 4. **Confirm pairing** by rebooting and reading a disc, since GDR3120L firmware rejects the key
    read (MODE SENSE page `0x25`).
 5. Note the revision and firmware of every drive tested, and whether it survived.
