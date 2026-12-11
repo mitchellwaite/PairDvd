@@ -1,27 +1,12 @@
 //------------------------------------------------------------------------------
-// HitachiBlobs.h  -  Data for the Hitachi GDR3120L firmware check, from JungleFlasher 0.1.96:
-// the drive-side code it uploads (MN103 CPU) to read the flash, and hashes of its stock images.
-// Data only; included by DvdPair.cpp.
-//
-// Copied byte for byte from JungleFlasher's "Ram Upload" method (Form1.method_396) and its
-// unlock (method_383). See HITACHI.md, "Detecting custom firmware".
-//
-// Read routines (384 bytes, uploaded to drive RAM 0x80000000 with E7 'HIT' 3B 06, run with
-// E7 'HIT' 3B 07): they copy one chunk of flash to the host. The five builds differ only in
-// the firmware RAM addresses they use (29 bytes). JungleFlasher patches two fields before
-// each upload, both little-endian u32:
-//   +2   chunk size in bytes
-//   +11  flash address to read (0x91000000 + offset)
-// and recomputes a 16-bit checksum into the last two bytes it sends (see HitUpload).
-//
-// Unlock routines (12 bytes, poked to RAM 0x80000000 one byte at a time with E7 'HIT' CC and
-// run with MODE SELECT 55 10 'HL'): set the flag that 0047/0059 firmware requires before it
-// accepts 3B 06, and before "disable execute" clears execute mode.
-//   0046/0047: bset 0x10,(0x05A5)   0058/0059: bset 0x10,(0x05A9)
-// 0078 has no such flag. 0079 does (0x05BD), but stock 0078/0079 firmware makes E7 'HIT' CC (and
-// the 01/02/03 RAM read/write) an error, so only code read from a disc can set it: JungleFlasher's
-// "79 Unlock" audio CD (kHitUnlock79). The tool's 0079 unlock is switched off (HIT_79_UNLOCK in
-// DvdPair.cpp; HITACHI_79_UNLOCK.md).
+// HitachiBlobs.h - JungleFlasher 0.1.96 data for the GDR3120L check (data only; DvdPair.cpp).
+// - Read routines (384 bytes, MN103): uploaded with 3B 06, run with 3B 07, return one chunk.
+//   Patched per upload (LE u32): +2 chunk size, +11 flash address (0x91000000 + offset);
+//   checksum in the last 2 bytes (HitUpload). [method_396]
+// - Unlock routines (12 bytes): poked with E7 CC, run with 55 10 'HL'; set the unlock flag
+//   0047/0059 need for 3B 06. [method_383]
+// - 0079's flag (0x5BD) can't be poked (CC is a stub): only the 79 Unlock CD's code sets it.
+// - Stock SHA-1s of each revision's code.
 //------------------------------------------------------------------------------
 #ifndef HITACHIBLOBS_H
 #define HITACHIBLOBS_H
@@ -134,9 +119,8 @@ static const unsigned char kHitRead59[384] = {
     0xCF,0x08,0xF2,0xE4,0xCB,0xCB,0xF0,0x70,0xCE,0x08,0xF0,0xFC,0xCF,0x08,0xF0,0x60,
     0xF2,0xF3,0xCB,0xCB,0xCE,0x08,0xF0,0xFC,0xCB,0xCB,0xCB,0xCB,0xCB,0xCB,0xB7,0x56,
 };
-// 0078/0079 read routine [JungleFlasher 0.1.96 struct45_0, its "79 / 78" routine]. Uses the RAM
-// variables of the 0078/0079 builds (0x644, 0x648, 0x64C, 0x6F1-0x6F4, 0x8DC, 0x5BE, 0x5C1), which
-// all eight stock builds share.
+// 0078/0079 read routine [JungleFlasher 0.1.96 struct45_0, "79 / 78"]; RAM addresses shared by
+// all eight stock builds.
 static const unsigned char kHitRead79[384] = {
     0xFC,0xCC,0x00,0x80,0x00,0x00,0x03,0xDC,0x08,0xFC,0xCC,0x00,0x00,0x00,0x90,0xCA,
     0x05,0xCB,0xCB,0xCB,0xF1,0xE0,0x01,0x44,0x06,0x38,0xDC,0x08,0x39,0xDC,0x08,0x2E,
@@ -172,22 +156,16 @@ static const unsigned char kHitUnlock59[12] = {
     0xFE,0x80,0xA9,0x05,0x10,0x80,0x04,0x02,0xDD,0x06,0xF0,0xFC,
 };
 
-// 0079 unlock, as JungleFlasher's "79 Unlock" audio CD carries it (79_Unlock.rar, Image.bin): about
-// 960 copies, each behind a run of nops (0xCB), all through the audio, so whatever part of it
-// playback leaves at RAM 0x80000000 slides into one. Not uploaded: the tool only looks for it in
-// the disc's audio (READ CD) to make sure the disc in the drive is that CD.
+// 0079 unlock as on the 79 Unlock CD (Image.bin, ~960 copies behind nops). Never uploaded: only
+// used to recognize the disc.
 //   bset 0x10,(0x05BD); mov 4,d0; movbu d0,(0x06F1); rets
 static const unsigned char kHitUnlock79[12] = {
     0xFE,0x80,0xBD,0x05,0x10,0x80,0x04,0x02,0xF1,0x06,0xF0,0xFC,
 };
 
-// SHA-1 of 0x6000-0x3E7FB (the checksummed code, without the checksum word) of JungleFlasher
-// 0.1.96's stock images (firmware/Stock Firmware/Hitachi (Phat)/origNN.bin). Those are templates
-// with the word zeroed, which JungleFlasher recomputes when it restores a drive; the code itself
-// is factory code (orig46 hashes the same as a factory 0046 dump, whose word adds up; two factory
-// 0079 dumps hash the same as orig79-4b00). The check only calls firmware stock when its code
-// matches a hash for its revision and the word is set and adds up. 0078 and 0079 have four stock
-// builds each, named after their key offset (0x4B00, 0x4C30, 0x4D20, 0x4E10).
+// SHA-1 of 0x6000-0x3E7FB (code without the checksum word) of JungleFlasher's origNN.bin.
+// - Templates with the word zeroed; the code matches factory dumps (0046, 0079).
+// - 0078/0079: four builds each, by key offset (4B00, 4C30, 4D20, 4E10).
 typedef struct _HIT_STOCK_HASH {
     const char*   Revision;
     unsigned char Sha1[20];

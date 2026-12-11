@@ -31,7 +31,13 @@ a tool is broken.
 - **Vendored:** XexTool (`tools`; override with `%XEXTOOL%`). Link the same lib set the flasher
   uses.
 - **`HitachiBlobs.h`:** data only (JungleFlasher's drive-side code and stock hashes), included by
-  `DvdPair.cpp`, so `build.bat` doesn't list it.- **`tools/hitachi_fw.py`** (Python 3, not part of the build): inspects and repairs GDR3120L
+  `DvdPair.cpp`, so `build.bat` doesn't list it.
+- **`tools/fakedrive`** (not part of the build): `DvdPair.cpp`'s Hitachi check and pairing gate
+  against a fake GDR3120L (`0078`, `0079` with the 79 Unlock CD, `0059`), built with g++ in WSL by
+  `run.sh` (`HIT_IMAGES` = folder with JungleFlasher's `orig*.bin` and the LT+ 3.0 builds, e.g.
+  `ixtreme-hitachi/build`; `CD79` = the 79 Unlock `Image.bin`). Run it after
+  changing the check.
+- **`tools/hitachi_fw.py`** (Python 3, not part of the build): inspects and repairs GDR3120L
   flash images. `info` reports the key slot, boot checksum and any jump into the parameter
   sector (stealth firmware); `rebuild` writes a key into a dump, restores code from a reference
   image and outputs the encrypted image for a programmer. `encrypt`/`decrypt` convert between a
@@ -95,20 +101,51 @@ a tool is broken.
 - **Hitachi `0078`/`0079`: no RAM peek/poke, and only `0079` needs an unlock.** In all eight
   stock builds, `E7 'HIT' 01/02/03` (RAM read/write) and `CC` (poke) go to an error stub
   (`[orig79-4b00 @0x9002573E]`, stubs `@0x90025823`/`@0x90025A4C`). `0078`'s upload path has no
-  unlock test, so JungleFlasher's Ram Upload reads it like `0032`–`0058`. `0079`'s `3B 06` and
-  upload handler test bit `0x10` of `0x5BD`, which nothing in the firmware sets, so only code from
-  a disc can unlock it (JungleFlasher's "79 Unlock" audio CD; the 21256 kernel's XGD3 runtime
-  patch also runs code read from the disc, `SataCdRomActivateHCDFRuntimePatch`). The kernel also
-  treats a working `E7 01` on `0078`/`0079` as modified firmware; LT+ keeps it stubbed.
-- **The 0079 unlock is paused and off** (`HIT_79_UNLOCK`). The CD, JungleFlasher's sequence,
-  the firmware facts (`3B 07`, the CD ring at `0x80000000`, PLAY vs READ CD, execute mode set only
-  if MODE SELECT byte `0x65C` is clear, which JungleFlasher's 8-byte `55 10` leaves to chance) and
-  all eight hardware runs are in `HITACHI_79_UNLOCK.md`.
+  unlock test, so JungleFlasher's Ram Upload reads it like `0032`–`0058`. `0079`'s `3B 06` tests
+  bit `0x10` of `0x5BD`, which nothing in the firmware sets, so only code from a disc can unlock
+  it (JungleFlasher's "79 Unlock" audio CD; the 21256 kernel's XGD3 runtime patch also runs code
+  read from the disc, `SataCdRomActivateHCDFRuntimePatch`). The kernel also treats a working
+  `E7 01` on `0078`/`0079` as modified firmware; LT+ keeps it stubbed.
+- **The 0079 unlock is back on (2026-12-11) and worked in hardware run 10.** Eight runs on
+  2026-12-10 were read as failures, but their test (a bare `55`) can't see the flag on
+  `0078`/`0079`. A good `3B 07` means the CD's routine ran: status goes out only once the code at
+  `0x80000000` writes 4 to `cmd_phase` (`0x6F1`), which the routine does after setting the flag.
+  The tool sends **JungleFlasher's exact steps** (user, after run 9): its 79 Unlock (play 500 ms,
+  pause, eject, 8-byte `55 10` with the answer ignored, `3B 07`), then its Read (STOP, 7 s if
+  good, the upload/run loop). It doesn't test the flag: a chunk coming back shows it. The CD, the
+  firmware facts, the run log and what to record on the next run are in `HITACHI_79_UNLOCK.md`.
+- **The 0079 check works from the 360 (run 10, 2026-12-11):** unlocked, read, reported `CUSTOM`.
+  **The wrong-checksum `3B 06` probe doesn't:** it got no answer at the end of run 10 and right after
+  the unlock in run 9; every good-checksum upload works (also on `0047`, user). The drive's error
+  path looks ordinary (error 7 → `4/00/00`). The 360 retries any `4/00`/`4/08` sense up to 4 times
+  (`SataCdRomFinishRequestSense` [21256 @0x800C6520]; limit from `SataCdRomStartIo`, 0 only for
+  IOCTL `0x4D018`). The kernel itself leaves `0078`/`0079` in execute mode after its XGD3 patch
+  (`SataCdRomActivateHCDFRuntimePatch`: Mode B, direct reads, 16-byte `55 10`, `3B 07`, nothing
+  after). So the check now ends the same way, and these revisions pair in execute mode
+  (Decision 10).
 - **Hitachi Mode B (`E7 'HIT' 30`) is never turned off.** The firmware clears it only in its
   power-on init (`[fw 0047 @0x90006662]`); the kernel has no disable and leaves `0078`/`0079` in
-  it after XGD3 discs. The `BB` handler doesn't test it. Execute mode (`3B 06`) does matter: while
-  it's set, MODE SELECT goes to the upload handler, so it must be cleared (bare `55`) before a
-  key write.
+  it after XGD3 discs. The `BB` handler doesn't test it.
+- **Execute mode (`3B 06`) differs by revision.**
+  - **`0032`–`0059`:** while it's set, MODE SELECT goes to the upload handler. So it must be cleared
+    (bare `55`) and read back before a key write.
+  - **`0078`/`0079`:** MODE SELECT in execute mode only skips its length checks
+    (`[orig78-4b00/orig79-4b00 @0x90025D05]`), then receives the list and applies the page code it
+    puts at RAM `0x65C` (`mode_select_apply @0x90025D81`). The upload handler is dead code there. So
+    a bare `55` never leaves execute mode, and it can act on a stale page code. Don't send one on
+    these revisions.
+  - **The key write works in execute mode on `0078`/`0079`:** a 58-byte `BB` list passes the length
+    checks anyway, page `3B` goes to `key_write_handler`, which tests neither execute mode nor
+    Mode B. So the tool leaves them in it, as JungleFlasher and the kernel do (Decision 10). It
+    worked on the user's `0079` (run 11, 2026-12-11).
+  - **Ways out on `0078`/`0079`** (firmware facts only; the tool sends none, and the code for the
+    first two was removed after run 11, user):
+    - an upload whose checksum is wrong on purpose (`3B 06`, 18 × `00` then `01 00`). The firmware
+      answers `4/00/00` with execute mode cleared `[@0x9002A157]`, but on hardware it got no
+      answer (runs 9, 10). `0079` takes it only with the unlock flag set; without the flag it
+      answers good and takes nothing.
+    - `E7 0E 'HL'` (vendor reset: clears execute mode, closes an open tray, `6/29/00` next), an ATA
+      reset, or power-off.
 ## Decisions
 
 0. **The tool never writes to the console.** It only reads the KeyVault key and writes it to the
@@ -150,8 +187,27 @@ a tool is broken.
    (RGH/JTAG) that neutralizes those checks. The user runs such a patch.
 8. **Exiting.** BACK on the main menu returns to the dashboard
    (`XLaunchNewImage(XLAUNCH_KEYWORD_DEFAULT_APP, 0)`, as the NAND flasher does), since nothing
-   has been written. After a pairing attempt runs (success or failure, not a cancel), the only
-   option is "Press A to reboot".
+   has been written. After a successful pairing the only option is "Press A to reboot"; after a
+   failed one, only A = retry (caveats).
+   - **A closes the tray before rebooting** (user: nothing before A; booting with the tray part
+     open can start the drive's firmware in an odd mode). Only a GDR3120L in Mode B is asked:
+     on A, MECHANISM STATUS (`BD`, byte 1 bit 4 = door open); if open, "Closing the drive
+     tray...", START STOP UNIT `1B` LoEj + Start (not immediate: answers once closed), then
+     `BD` again. Once it reads closed: " Closed. Rebooting.", 2 s so the log stays readable (user),
+     then the reboot; otherwise the drive error and "Close the drive tray, then press A to
+     reboot". Any other drive, or a GDR3120L not in Mode B
+     (`0079` without the CD), reboots at once: in normal mode the GDR3120L refuses both
+     commands (`1B` `5/81/00`, `BD` invalid opcode) [orig79-4b00 `atapi_start_stop_unit`
+     @0x9002B1CC, `ssu_load` @0x9002B425, `atapi_mechanism_status` @0x9002A9F2; no per-build
+     branches in the ixtreme-hitachi source].
+   - **Not the SMC** (user: "we know it doesn't work"). On hardware (2026-12-11, `0079` after the
+     79 Unlock) the SMC's tray query (`0A`) read `62` (closed) with the tray open, and the console
+     rebooted. Cause, from the firmware: the drive's tray line to the console (port `0xD98C` bit
+     0) drops while the tray moves in normal mode, but stock Mode B holds it high
+     (`tray_apply_status`; LT+ patch 2 undoes this), and the tool sets Mode B before the 79
+     Unlock's eject. So the SMC never saw the tray open. The SMC path (`HalOpenCloseODDTray`,
+     query `0A`) was removed. The drive-side close worked on the user's `0079` (2026-12-11, tray
+     left open after the 79 Unlock: closed, then rebooted).
 9. **Hitachi GDR3120L `0032`–`0059`: pair only verified stock firmware** (user: "I don't want to
    be responsible for a brick"). `Odd_CheckHitachiFirmware` reads `0x5000`–`0x3E7FF` exactly as
    JungleFlasher 0.1.96's "Ram Upload" does (blobs and stock SHA-1s in `HitachiBlobs.h`; mirror
@@ -173,22 +229,60 @@ a tool is broken.
    set key bug. Please restore to stock firmware before attempting to use PairDvd", wrapped by
    hand); only BACK is offered. A wrong checksum, a failed check or a stuck execute mode also hide
    A, with a one-line reason. The old X-to-confirm prompt is gone: the report is on screen before
-   A is pressed. **`0078` is checked too** (user: report CFW on 78/79 even though the key write
-   is safe): four stock hashes (one per key-offset build), JungleFlasher's "79 / 78" routine, no
-   unlock, and pairing stays offered on custom firmware. Its RAM can't be read, so execute mode
-   is confirmed off by a second bare `55` (`HitConfirmExecuteOff`: good status outside execute
-   mode, sense `5/26/00` inside, `[orig78-4b00 @0x90025D76, @0x900267B5]`); the tool's own step.
-   **`0079` isn't checked** (user, 2026-12-10, after eight failed hardware runs: "assume a 79
-   drive is safe"): `HIT_79_UNLOCK 0` leaves it out of `kHitGroups`, so it shows `known-good` and
-   pairs like any other safe drive. The 79 Unlock CD code (disc check, READ CD fill, unlock,
-   confirmation, unlock log) is kept and compiled but unreachable. Everything about it, the run
-   log and the next step (the kernel's 16-byte `55 10`) is in `HITACHI_79_UNLOCK.md`; resume from
-   there.
+   A is pressed.
+   - **Screen layout** (user, after run 11): the title, then start-up and progress messages (HV
+     patch, "Looking for the 79 Unlock CD", "Unlocking the drive", "Reading the drive's
+     firmware"), then a dash line, the drive report (`Drive:`, `Family:`, `Firmware:` and the
+     lines that explain it, `DVD key:`) and a dash line, then "A disc is in the drive..." if one
+     is, and the menu. Nothing but the drive report goes between the dash lines (`PrintRule`,
+     `ShowDrive`).
+   - **`0079` progress** (user): each result goes on its message's line, in the user's words:
+     "Looking for the 79 Unlock CD, please wait... Found it." (else `Not found.` / `Couldn't read
+     it.`), then "Unlocking the drive, please wait... Unlocked, remove the unlock CD", then
+     "Reading the drive's firmware, please wait..." on its own line. "Unlocked" comes once the
+     CD's code has run (`3B 07` good) and the CD is ejected; a chunk coming back in the read is
+     what proves the flag. An unlock that stops before that ends the line with `Failed, remove
+     the unlock CD` once the CD is ejected, else `Failed`. `DvdPair.cpp` reports both points
+     through `Odd_SetHitachiProgress` (`HITACHI_STEP_CD_EJECTED`, `HITACHI_STEP_UNLOCKED`). The
+     unlock line is 547 px in the console font: it fits 720p (1152 px of safe area) but would
+     wrap on a 480p display (544 px). There is no "leave the tray open" warning (shut on the CD,
+     the tray would spin it into the drive's buffer mid-read), and the old "Take the 79 Unlock
+     CD out and close the tray" and "Unlocked by the 79 Unlock CD" lines are gone.
+   - **Custom firmware on `0078`/`0079`** reads `Firmware: CUSTOM (Pairing safe on 78/79)` (the
+     user's wording), in place of the old "Pairing is safe with every known ... firmware" line.
+   - **`0078`/`0079` are checked again** (`HIT_78_79_CHECK 1`). The user's ask: report CFW on
+     78/79 even though the key write is safe. Off 2026-12-10/11 ("skip 78/79 since the key write
+     is safe"; "assume a 79 drive is safe"). Back on 2026-12-11 (user: "re-enable the 78/79
+     codepath and start from what we did in step 3", read as hardware run 3's sequence). After run
+     9 (user: "I want you to follow the exact same steps as JungleFlasher"): no flag test, no play
+     position read, JungleFlasher's 8-byte `55 10`, and its STOP + 7 s before the read. The STOP
+     is on `0078`/`0079` only: `0032`–`0059` keep the sequence tested on `0047` (user: "The code
+     that existed prior to this 79 effort *was* tested on 0047 drives so we know it works fine").
+   - They're one group, `0078/0079`, like JungleFlasher's "79 / 78" (user: same routines, only
+     0079 needs the unlock CD). There are four stock hashes per revision (one per key-offset build)
+     and one read routine.
+   - Pairing stays offered on custom firmware. `0078` is read with the drive empty, no unlock.
+     `0079` is read only with the 79 Unlock CD in the drive (the group's `DiscRev`); without the CD
+     it isn't checked and pairs.
+   - **They pair in execute mode** (user, after run 10, choosing "Pair in execute mode" over
+     another way out). Nothing is sent after the read, as JungleFlasher and the kernel's XGD3 patch
+     leave the drive, and the key write works there (Key findings). `ExecuteMode` is 1 after a read
+     whose uploads were taken. Pairing is refused only when the check stopped on a timeout after
+     Mode B ("The drive stopped answering"; nothing written, power cycle). The old ending, the
+     wrong-checksum `3B 06` that got no answer in runs 9 and 10 (or the vendor reset), was kept
+     behind a switch until run 11 showed pairing in execute mode works; then its code was removed
+     (user: "we know *this* path works").
+   - The `0079` unlock is JungleFlasher's only. The alternatives tried in runs 4–9 (READ CD fill,
+     spindle stop, the kernel's 16-byte `55 10`, the play position read) were behind `HIT_79_*`
+     switches until runs 10 and 11 confirmed JungleFlasher's steps; then the switches and their
+     code were removed (user). Their results, the run log and what to record next are in
+     `HITACHI_79_UNLOCK.md`.
 11. **Reading the drive key (X) is hidden** (user: it doesn't really work; keep it for testing a
    drive that supports it). X still runs `DoReadKey` from the main menu; it just isn't listed.
 12. **The main screen reads the console's DVD key and prints it** (user), as `DVD key:` at the
-   end of the info box, after the drive report (user) (`ShowConsoleKey`; `CheckKernel`'s devkit
-   HV patch runs before it). If `XeKeysGetKey(0x1A)` fails, the line says `NOT READABLE` with
+   end of the drive report, the last line before the closing dash line (user) (`ShowConsoleKey`;
+   `CheckKernel`'s devkit HV patch runs before it). If `XeKeysGetKey(0x1A)` fails, the line says
+   `NOT READABLE` with
    the status and A is hidden (user: refuse pairing without the key). The drive report and
    firmware check run either way. Pairing reads the key again before writing it.
 
@@ -207,16 +301,18 @@ a tool is broken.
     `0xC000016B` on the set-key write (no disc in the drive).
   - **Cause:** stealth custom firmware on the `0047` drives (see Key findings). It matches both
     failures exactly; the firmware on those drives hasn't been confirmed by a chip read yet.
-  - **Firmware check on a GDR3120L `0032`–`0059` and `0078`** (`ShowDrive` in `main.cpp`,
-    Decisions 9 and 10). Tested only off-console so far (DvdPair.cpp built in WSL against a fake
-    drive serving real images, incl. every LT+ build and the failure paths). Not yet confirmed on
-    hardware: that the read works from the 360, that execute mode reads back clear (on `0078`:
-    that the second bare `55` returns good status), and that the key write works with the drive
-    left in Mode B.
-  - **`0079` with the 79 Unlock CD: eight runs, never unlocked; paused and switched off**
-    (`HIT_79_UNLOCK`, Decision 10). The run log, what was ruled out and the next step (run 8's
-    `55 10` came back good without turning execute mode on; send the kernel's 16-byte list) are in
-    `HITACHI_79_UNLOCK.md`.
+  - **Firmware check on a GDR3120L `0032`–`0059`, `0078` and `0079`** (`ShowDrive` in
+    `main.cpp`, Decisions 9 and 10). The `0032`–`0059` check (as it was before the `0079` work)
+    has been tested on `0047` drives and works (user, 2026-12-11). Also tested off-console
+    (`tools/fakedrive`, serving real images, incl. LT+ builds and the failure paths). On the
+    user's `0079` with the 79 Unlock CD: run 10 unlocked and read it (`CUSTOM`), and run 11 paired
+    it right after the check, with the drive in Mode B and execute mode (user: "it worked",
+    2026-12-11). Not yet confirmed on hardware: the `0078` read and pairing.
+  - **`0079` with the 79 Unlock CD: eight runs on 2026-12-10, read then as failures**, probably
+    wrongly (Key findings). Run 9 (2026-12-11): `3B 07` ok, then the flag test's `3B 06` timed out.
+    Run 10, JungleFlasher's exact steps: unlocked and read (`CUSTOM`), then the closing probe timed
+    out and pairing was refused. The probe is gone since (Decision 10). Run 11: checked and paired.
+    Run log and next steps in `HITACHI_79_UNLOCK.md`.
   - **Ready wait before every key write** (`OddWaitReady`): TEST UNIT READY repeated while
     `0xC00000A3`/`0xC0000185`, up to 80 × 250 ms (the kernel's boot loop limits); a timeout or
     never-ready aborts without writing. Added for Hitachi (libxenon had to do the same); not in
@@ -235,7 +331,7 @@ a tool is broken.
 - **A read the drive answers with less than the data length fails with `0xC000003C`**
   (STATUS_DATA_OVERRUN, from `SataDiskTransferInterrupt`: bus master still active at the
   interrupt), with what was sent in the buffer. READ TOC always does (804 bytes asked, 20 sent
-  for one track), so the 79 Unlock CD check (off, `HIT_79_UNLOCK`) takes it as success, as the
+  for one track), so the 79 Unlock CD check takes it as success, as the
   kernel's own READ TOC and READ DVD STRUCTURE do (`SataCdRomFinishGenericWithOverrun` [21256 @0x800C6998]). The tool's
   other reads ask for fixed-size answers (INQUIRY, the key page, RAM and flash chunks, READ CD
   sectors), so a `0xC000003C` from one of those is still a failure.
@@ -244,10 +340,10 @@ a tool is broken.
   (not the kernel itself: nothing in it calls `IoDismountVolumeByName`, probably XAM), and every
   request on a handle opened before then fails in the file system (`RawxPassIrpDownToTargetDevice`,
   `OdfxFsdDeviceControl` [21256]) without reaching the drive. JungleFlasher on Windows keeps its
-  handle across the eject. So the 79 Unlock (off, `HIT_79_UNLOCK`) opens the drive again after
-  its eject (`HitEjectAndReopen`), and `55 10`, `3B 07` and the cleanup's "disable execute" resend
-  on a new handle if they still get `0xC000026E` (`HitSendReopening`). Any new code that ejects
-  must do the same.
+  handle across the eject. So the 79 Unlock opens the drive again after its eject
+  (`HitEjectAndReopen`), and `55 10` and `3B 07` resend on a new handle if they still get
+  `0xC000026E` (`HitSendReopening`). Any new code that ejects must do
+  the same.
 - **Pairing is refused with a disc in the drive.** `Odd_CheckDisc` sends TEST UNIT READY; no
   media (2/3A) = empty, ready or not-ready = disc. The tool asks the user to eject and re-run.
 - **Failures always show the drive's error; tracing is opt-in** (user: tracing off, but error
