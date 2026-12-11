@@ -226,8 +226,13 @@ static int PrintFirmwareCheck(const HITACHI_FW_CHECK* c, const DVDP_DRIVE_ERROR*
             dprintf("Firmware: STOCK\n");
             break;
         case HITACHI_FW_CUSTOM:
-            // user's wording
-            dprintf(c->KeyWriteRisk ? "Firmware: CUSTOM\n" : "Firmware: CUSTOM (Pairing safe on 78/79)\n");
+            // 78/79: user's wording. 0032-0059: the key goes in as JungleFlasher writes it.
+            if (!c->KeyWriteRisk)
+                dprintf("Firmware: CUSTOM (Pairing safe on 78/79)\n");
+            else if (c->FlashKeyWrite)
+                dprintf("Firmware: CUSTOM (key written the JungleFlasher way)\n");
+            else
+                dprintf("Firmware: CUSTOM\n");
             break;
         case HITACHI_FW_BAD_CHECKSUM:
             dprintf("Firmware: STOCK, checksum WRONG\n");
@@ -242,7 +247,8 @@ static int PrintFirmwareCheck(const HITACHI_FW_CHECK* c, const DVDP_DRIVE_ERROR*
     }
     if (c->PairAllowed)
         return 1;
-    if (c->KeyWriteRisk && c->Result == HITACHI_FW_CUSTOM) {
+    if (c->KeyWriteRisk && c->Result == HITACHI_FW_CUSTOM && c->Fingerprint != 1) {
+        // Not a build JungleFlasher's fingerprint knows: its write would abort too.
         // user's wording, hand-wrapped (the console breaks mid-word)
         dprintf("Custom firmware detected on Hitachi affected by the ixtreme\n");
         dprintf("set key bug. Please restore to stock firmware before\n");
@@ -361,6 +367,42 @@ static int ShowDrive(int* outDiscIn)
     return canPair;
 }
 
+// Custom-firmware key write (0032-0059): one line per step.
+static void KeyWriteProgress(HITACHI_STEP step)
+{
+    switch (step) {
+        case HITACHI_STEP_FLASH_READ:   dprintf("  Reading the drive's flash, please wait...\n"); break;
+        case HITACHI_STEP_FLASH_TEST:   dprintf("  Testing a flash write (sector 3F000)...\n"); break;
+        case HITACHI_STEP_FLASH_WRITE:  dprintf("  Writing the key (sector 4000)...\n"); break;
+        case HITACHI_STEP_FLASH_VERIFY: dprintf("  Reading the flash back, please wait...\n"); break;
+        default: break;
+    }
+}
+
+// Pairing result. Custom-firmware key write: the step that failed, and whether the flash was
+// touched.
+static void ReportPair(DVDP_STATUS st)
+{
+    HITACHI_KEY_WRITE w;
+    Odd_GetHitachiKeyWrite(&w);
+    if (w.Used && w.AlreadySet)
+        dprintf("  The drive already holds this console's key: nothing written.\n");
+    if (!w.Used || st >= 0) {
+        ReportPairStatus(st);
+        return;
+    }
+    dprintf("  FAILED (0x%08X)\n", (unsigned)st);
+    if (w.FailedStep)
+        dprintf("  Step: %s\n", w.FailedStep);
+    if ((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_DUMP_MISMATCH)
+        dprintf("  The flash read isn't what the firmware check read.\n");
+    else if ((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_VERIFY_FAILED)
+        dprintf("  The flash read back doesn't match what was written.\n");
+    PrintDriveError();
+    if (w.SectorsWritten == 0)
+        dprintf("  Nothing was written to the drive's flash.\n");
+}
+
 // One pairing attempt; the user picks OLD/NEW if AUTO defers.
 // Returns nonzero once an attempt ran (*outStatus), 0 if cancelled.
 static int DoPair(DVDP_STATUS* outStatus)
@@ -372,7 +414,9 @@ static int DoPair(DVDP_STATUS* outStatus)
     }
     dprintf("Pairing drive to this console (KeyVault key -> drive)...\n");
     Odd_ClearLastError();
+    Odd_SetHitachiProgress(KeyWriteProgress);
     DVDP_STATUS st = DvdPair_PairConnectedDrive(DVDP_ODD_AUTO);
+    Odd_SetHitachiProgress(0);
 
     int chooseMethod = ((unsigned)st == (unsigned)DVDP_STATUS_CHOOSE_METHOD);
     if (chooseMethod || (unsigned)st == (unsigned)DVDP_STATUS_UNKNOWN_FIRMWARE) {
@@ -406,7 +450,7 @@ static int DoPair(DVDP_STATUS* outStatus)
         WaitAllReleased();
         return 0;
     }
-    ReportPairStatus(st);
+    ReportPair(st);
     WaitAllReleased();
     *outStatus = st;
     return 1;

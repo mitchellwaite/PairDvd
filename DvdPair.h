@@ -65,9 +65,11 @@ DVDP_STATUS Odd_DetectDrive(DVD_DRIVE_INFO* outInfo);
 // - AUTO: OLD, or returns CHOOSE_METHOD / UNKNOWN_FIRMWARE without writing.
 // - OLD/NEW: forced.
 // - Any method: HITACHI_UNVERIFIED, without writing, for a covered GDR3120L the check didn't pass.
+// - GDR3120L 0032-0059 the check found custom firmware on: written into the flash as
+//   JungleFlasher's Manual Spoof does, whatever the method (Odd_GetHitachiKeyWrite).
 DVDP_STATUS DvdPair_PairConnectedDrive(DVDP_ODD_METHOD method);
 
-// Write the key with a given method (no detection, no KeyVault read).
+// Write the key with a given method (no KeyVault read). Same Hitachi gate and paths as above.
 DVDP_STATUS Odd_SetDriveKeyMethod(const unsigned char key[DVDP_DVD_KEY_SIZE],
                                   DVDP_ODD_METHOD method);
 
@@ -108,14 +110,23 @@ int Dvd_IsTrayOpen(void);
 int Dvd_CloseTray(void);
 
 // --- Hitachi GDR3120L firmware check ------------------------------------------
-// - 0032-0059: the key write erases flash 0x4000-0x5FFF, where stealth CFW keeps code (brick).
-//   Only verified stock firmware may pair.
+// - 0032-0059: the drive's key write (BB/30) erases flash 0x4000-0x5FFF, where stealth CFW keeps
+//   code (brick). Stock pairs with BB/30; custom firmware never gets it: the key is written into
+//   flash sector 0x4000 as JungleFlasher's Manual Spoof does (user, 2026-12-11).
 // - 0078/0079 (HIT_78_79_CHECK): key write safe on every build; the result is only reported.
 //   0079 needs JungleFlasher's 79 Unlock CD.
 // - Reads the flash as JungleFlasher 0.1.96 does. HITACHI.md, HITACHI_79_UNLOCK.md.
 
 // A covered GDR3120L that isn't PairAllowed (or wasn't checked). Nothing written.
 #define DVDP_STATUS_HITACHI_UNVERIFIED ((DVDP_STATUS)0xE0000003L)
+
+// Custom-firmware key write: the flash read before writing isn't what it should be (revision
+// fingerprint, the check's read, or a sector other than the key's changed). Nothing written.
+#define DVDP_STATUS_HITACHI_DUMP_MISMATCH ((DVDP_STATUS)0xE0000004L)
+
+// Custom-firmware key write: a flash read-back doesn't match what was written (the stability
+// test, or the final compare).
+#define DVDP_STATUS_HITACHI_VERIFY_FAILED ((DVDP_STATUS)0xE0000005L)
 
 typedef enum {
     HITACHI_FW_STOCK = 0,      // stock code, 0x5000-0x5FFF erased, checksum set and good
@@ -138,8 +149,12 @@ typedef struct _HITACHI_FW_CHECK {
                                   // read chunk came back
     int           ExecuteMode;    // at the end: 1/0, -1 unknown. 0032-0059: read from RAM;
                                   // 0078/0079: left on, 1 once an upload was taken
-    int           KeyWriteRisk;   // 1: 0032-0059 (stock only); 0: 0078/0079
-    int           PairAllowed;    // 0032-0059: STOCK and execute mode off;
+    int           KeyWriteRisk;   // 1: 0032-0059 (BB/30 on stock only); 0: 0078/0079
+    int           Fingerprint;    // 0032-0059: 1/0, JungleFlasher's revision fingerprint of the
+                                  // read matches the INQUIRY revision; -1 not computed
+    int           FlashKeyWrite;  // 1: CUSTOM 0032-0059 pairs with JungleFlasher's sector write:
+                                  // fingerprint matches, execute mode read back
+    int           PairAllowed;    // 0032-0059: STOCK and execute mode off, or FlashKeyWrite;
                                   // 0078/0079: unless the drive stopped answering
     int           CdOrder;        // 0079: HITACHI_CD_ORDER_*, 0 = not checked
 } HITACHI_FW_CHECK;
@@ -174,20 +189,35 @@ typedef enum {
 // READ TOC + READ CD of the first sectors, after a ready wait. Read-only: safe with any disc.
 DVDP_STATUS Odd_CheckHitachiUnlockDisc(int* outKind);
 
-// Read flash 0x5000-0x3E7FF (never the key sector) and classify it.
+// Read flash 0x5000-0x3E7FF (the key sector is read only when pairing CFW) and classify it.
 // - Mode B first (stays on until power-off).
 // - 0079: disc check, then JungleFlasher's 79 Unlock (play, pause, eject, 55 10, 3B 07).
 // - 0078/0079: JungleFlasher's STOP + 7 s before the read; nothing after (left in execute mode).
 // - 230 upload/run pairs. Returns 0 once read (verdict in out->Result), else the failing status.
 DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out);
 
-// 0079 progress callback (0 = none).
+// Progress callback (0 = none): the 0079 check, and the custom-firmware key write.
 typedef enum {
     HITACHI_STEP_CD_EJECTED = 1,  // CD ejected; tray stays open (shut, it would refill the buffer)
-    HITACHI_STEP_UNLOCKED         // 3B 07 good, CD out; the flash read starts
+    HITACHI_STEP_UNLOCKED,        // 3B 07 good, CD out; the flash read starts
+    HITACHI_STEP_FLASH_READ,      // key write: reading the whole flash
+    HITACHI_STEP_FLASH_TEST,      // key write: stability test on sector 0x3F000
+    HITACHI_STEP_FLASH_WRITE,     // key write: writing sector 0x4000
+    HITACHI_STEP_FLASH_VERIFY     // key write: reading the whole flash back
 } HITACHI_STEP;
 typedef void (*HITACHI_PROGRESS_FN)(HITACHI_STEP step);
 void Odd_SetHitachiProgress(HITACHI_PROGRESS_FN fn);
+
+// The last pairing's custom-firmware key write (0032-0059 CFW). JungleFlasher's Manual Spoof
+// ("Flashing Keys to"): STOP, unlock, read the flash, stability test on 0x3F000, write sector
+// 0x4000 with the key at 0x4F00, read the flash back. HITACHI.md, "Pairing custom firmware".
+typedef struct _HITACHI_KEY_WRITE {
+    int         Used;             // 1: the last pairing went this way
+    const char* FailedStep;       // 0 once written and read back (or AlreadySet)
+    int         SectorsWritten;   // sector writes run (3B 07 sent); 0 = flash untouched
+    int         AlreadySet;       // the flash already held this key: nothing written
+} HITACHI_KEY_WRITE;
+void Odd_GetHitachiKeyWrite(HITACHI_KEY_WRITE* out);
 
 #ifdef __cplusplus
 }

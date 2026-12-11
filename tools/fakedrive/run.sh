@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build and run the fake-drive test of DvdPair.cpp (fakedrive.cpp) in WSL or any Linux with g++.
-#   HIT_IMAGES  folder with JungleFlasher's orig78-4b00.bin, orig79-4b00.bin, orig59.bin and the
-#               LT+ 3.0 builds LTPlus-78-4b00-3.0.bin / LTPlus-79-4b00-3.0.bin (plaintext)
+#   HIT_IMAGES  folder with JungleFlasher's orig78-4b00.bin, orig79-4b00.bin, orig59.bin, orig47.bin and
+#               the LT+ builds LTPlus-78-4b00-3.0.bin, LTPlus-79-4b00-3.0.bin, LTPlus-47-2.0.bin,
+#               LTPlus-59-2.0.bin (plaintext), e.g. ixtreme-hitachi/build
 #   CD79        JungleFlasher's 79 Unlock Image.bin
 #   OUT         build folder (default: a temp folder)
 # Pass -v to print every command each scenario sends.

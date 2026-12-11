@@ -6,7 +6,10 @@
 //   - 0079: 3B 06 without the unlock flag answers good and takes nothing.
 //   - 3B 07 answers only if the code ends the command (CD routine yes, music hangs).
 //   - The kernel's REQUEST SENSE writes 00 to b65C.
-//   - 0059: RAM read/poke work; MODE SELECT in execute mode goes to the upload handler.
+//   - 0047/0059: RAM read/poke work; MODE SELECT in execute mode goes to the upload handler.
+//     BB/30 erases 0x4000-0x5FFF; with stealth code at 0x5000 the drive stops answering after it.
+//   - JungleFlasher's sector-write stub (0047/0059): an SST part, 4 KB sectors. Decrypted with
+//     the decrypt table (not DvdPair.cpp's encrypt), so the round trip checks HitEncrypt.
 // - PLAY's slot-0 contents aren't known from the firmware: the fake puts sector 10 there
 //   (runs 3-7 say audio gets there; Knobs.PlayFillsSlot0).
 #include <cstdio>
@@ -66,12 +69,15 @@ struct Knobs {
     bool Reject5510 = false;        // 55 10 is answered 5/26/00
     bool HangAfterUnlock = false;   // stops answering after the CD's routine ran (run 6)
     bool TrayStuck = false;         // 1B LoEj + Start answers good, the tray stays open
+    bool WriteIgnored = false;      // sector writes answer good, the flash doesn't change
+    int  CorruptAt = -1;            // the first sector write covering this offset flips its byte
+    bool WriteHang = false;         // a sector write erases, then the drive stops answering
 };
 
 static const int kSlots = 87, kSector = 2352;
 
 struct Drive {
-    int Rev = 79;                    // 78, 79 or 59
+    int Rev = 79;                    // 78, 79, 47 or 59
     Knobs K;
     std::vector<unsigned char> Flash; // 0x40000 plaintext image
     std::vector<unsigned char> Cd;    // 79 Unlock CD (300 sectors), empty = some other audio CD
@@ -89,6 +95,7 @@ struct Drive {
     bool Hung = false;
     int MountGen = 1;
     unsigned char Key[16] = {0}; int KeyWrites = 0;
+    std::vector<unsigned> SectorWrites;   // offsets the write stub ran on
     unsigned char Ram[0x40] = {0};    // 0059: RAM 0x590..0x5CF
     std::vector<std::string> Log;
     int E7ReadsSent = 0;
@@ -119,11 +126,41 @@ static void AdvancePlay()
         D.Playing = false;
 }
 
+static bool Pre78() { return D.Rev == 47 || D.Rev == 59; }
+static const unsigned char* UnlockCode() { return D.Rev == 47 ? kHitUnlock47 : kHitUnlock59; }
+
 // What 3B 07 does with what's at 0x80000000 (slot 0).
 static bool Slot0IsReadRoutine()
 {
     return memcmp(&D.Ring[20], kHitRead79 + 20, 382 - 20) == 0 ||
-           memcmp(&D.Ring[20], kHitRead59 + 20, 382 - 20) == 0;
+           memcmp(&D.Ring[20], kHitRead59 + 20, 382 - 20) == 0 ||
+           memcmp(&D.Ring[20], kHitRead47 + 20, 382 - 20) == 0;
+}
+
+// JungleFlasher's sector write: the stub (but its patched fields) and both routines.
+static bool Slot0IsWriteStub()
+{
+    static const int same[][2] = { {0, 8}, {12, 30}, {34, 48}, {52, 64}, {66, 74} };
+    for (int i = 0; i < 5; ++i)
+        if (memcmp(&D.Ring[same[i][0]], kHitWriteStub + same[i][0], same[i][1] - same[i][0]))
+            return false;
+    return memcmp(&D.Ring[74], kHitWriteErase, sizeof(kHitWriteErase)) == 0 &&
+           memcmp(&D.Ring[1210], kHitWriteProgram, sizeof(kHitWriteProgram)) == 0;
+}
+
+// FirmCrypt decrypt [tools/hitachi_fw.py DEC]: bit DEC[i] of the stored word goes to bit 31 - i,
+// then XOR 0x8B8B8B8B.
+static void Decrypt(const unsigned char* in, unsigned char* out, unsigned n)
+{
+    static const int dec[32] = { 2,8,17,24,30,23,0,13,5,31,20,12,18,10,6,26,21,27,11,16,14,28,
+                                 7,1,22,3,19,9,29,15,25,4 };
+    for (unsigned i = 0; i < n; i += 4) {
+        uint32_t v = ((uint32_t)in[i] << 24) | (in[i + 1] << 16) | (in[i + 2] << 8) | in[i + 3], r = 0;
+        for (int b = 0; b < 32; ++b) r = (r << 1) | ((v >> dec[b]) & 1);
+        r ^= 0x8B8B8B8Bu;
+        out[i] = (unsigned char)(r >> 24); out[i + 1] = (unsigned char)(r >> 16);
+        out[i + 2] = (unsigned char)(r >> 8); out[i + 3] = (unsigned char)r;
+    }
 }
 
 static bool Slot0RunsUnlock()
@@ -172,16 +209,16 @@ static Result Commit()
 static Result ModeSelect(const unsigned char* c, const unsigned char* data, unsigned dataLen)
 {
     unsigned len = (c[7] << 8) | c[8];
-    if (D.Rev == 59 && D.Exec) {
+    if (Pre78() && D.Exec) {
         // 0032-0059: the upload handler.
         if (c[3] == 'H' && c[4] == 'L') {
-            if (memcmp(&D.Ring[0], kHitUnlock59, 12) == 0) D.Flag = true;
+            if (memcmp(&D.Ring[0], UnlockCode(), 12) == 0) D.Flag = true;
             return Err(0x0B);
         }
         D.Exec = false;
         return Err(0x0B);
     }
-    if (D.Rev == 59 && c[1] == 0x10 && len == 8) {      // JungleFlasher's enable execute
+    if (Pre78() && c[1] == 0x10 && len == 8) {          // JungleFlasher's enable execute
         D.Exec = true;
         return Result();
     }
@@ -197,9 +234,23 @@ static Result ModeSelect(const unsigned char* c, const unsigned char* data, unsi
     if (page == 0x3B) {                                  // key_write_handler
         if (cdb8 < 8) return Err(0x0B);
         if (cdb8 == 8) return Result();
-        if (D.Rev == 59 && D.Exec) return Err(0x0B);
+        if (Pre78() && D.Exec) return Err(0x0B);
         memcpy(D.Key, data + 10, 16);
         ++D.KeyWrites;
+        if (Pre78()) {
+            // key_write_handler: erase 0x4000-0x5FFF, write back record, vendor block, key.
+            bool code5000 = false;
+            for (int o = 0x5000; o < 0x6000; ++o)
+                if (D.Flash[o] != 0x74 && D.Flash[o] != 0xFF) code5000 = true;
+            unsigned char rec[4], vend[0x80];
+            memcpy(rec, &D.Flash[0x4000], 4); memcpy(vend, &D.Flash[0x4F80], 0x80);
+            memset(&D.Flash[0x4000], 0x74, 0x2000);
+            memcpy(&D.Flash[0x4000], rec, 4); memcpy(&D.Flash[0x4F80], vend, 0x80);
+            bool unlock = true;
+            for (int i = 0; i < 16; ++i) if (D.Key[i] != 0xFF) unlock = false;
+            if (!unlock) memcpy(&D.Flash[0x4F00], D.Key, 16);
+            if (code5000) D.Hung = true;                // stealth memcpy jumps into erased flash
+        }
         return Result();
     }
     if (page == 0x01 || page == 0x20 || page == 0x3C || page == 0x3E || page == 0x39)
@@ -308,23 +359,23 @@ static Result Execute(const unsigned char* c, unsigned char* data, unsigned data
             return Result();
         case 0x01:
             ++D.E7ReadsSent;
-            if (D.Rev != 59) return Err(0x11);
+            if (!Pre78()) return Err(0x11);
             {
                 unsigned a = BE32(c + 6), n = (c[10] << 8) | c[11];
-                D.Ram[0x5A2 - 0x590] = D.Exec ? 0x08 : 0;
-                D.Ram[0x5A9 - 0x590] = D.Flag ? 0x10 : 0;
+                D.Ram[(D.Rev == 47 ? 0x59E : 0x5A2) - 0x590] = D.Exec ? 0x08 : 0;
+                D.Ram[(D.Rev == 47 ? 0x5A5 : 0x5A9) - 0x590] = D.Flag ? 0x10 : 0;
                 for (unsigned i = 0; i < n && i < dataLen; ++i)
                     data[i] = (a + i >= 0x590 && a + i < 0x5D0) ? D.Ram[a + i - 0x590] : 0;
                 Result r; r.DataIn = n; return r;
             }
         case 0xCC:
-            if (D.Rev != 59) return Err(0x11);
+            if (!Pre78()) return Err(0x11);
             { unsigned a = BE32(c + 8); if (a >= 0x80000000u && a < 0x80000000u + 64) D.Ring[a - 0x80000000u] = c[5]; }
             return Result();
         case 0x3B: {
             unsigned len = BE32(c + 8);
             if (c[5] == 0x06) {
-                if ((D.Rev == 79 || D.Rev == 59) && !D.Flag) {
+                if ((D.Rev == 79 || Pre78()) && !D.Flag) {
                     if (D.K.NoData == UNTAKEN_TIMEOUT) return Timeout();
                     Result r; if (D.K.NoData == UNTAKEN_OVERRUN) r.Status = (int)0xC000003C;
                     return r;
@@ -345,6 +396,25 @@ static Result Execute(const unsigned char* c, unsigned char* data, unsigned data
                     unsigned n = LE32(&D.Ring[2]), a = LE32(&D.Ring[11]) - 0x91000000u;
                     for (unsigned i = 0; i < n && i < dataLen; ++i) data[i] = D.Flash[a + i];
                     Result r; r.DataIn = n; return r;
+                }
+                if (Slot0IsWriteStub()) {
+                    // cmd_phase the stub ends the command with [memory.inc]
+                    unsigned want = D.Rev == 47 ? 0x06D9 : D.Rev == 59 ? 0x06DD : 0x06F1;
+                    if ((D.Ring[64] | (D.Ring[65] << 8)) != want) { D.Hung = true; return Timeout(); }
+                    unsigned a = LE32(&D.Ring[8]) - 0x90000000u, n = LE32(&D.Ring[48]);
+                    if (a != LE32(&D.Ring[30]) - 0x90000000u || n != 0x1000 || (a & 0xFFF) || a >= 0x40000) {
+                        fprintf(stderr, "malformed sector write\n"); exit(2);
+                    }
+                    D.SectorWrites.push_back(a);
+                    if (D.K.WriteIgnored) return Result();
+                    memset(&D.Flash[a], 0x74, 0x1000);             // SST: one 4 KB sector
+                    if (D.K.WriteHang) { D.Hung = true; return Timeout(); }
+                    Decrypt(&D.Ring[2182], &D.Flash[a], n);
+                    if (D.K.CorruptAt >= (int)a && D.K.CorruptAt < (int)(a + n)) {
+                        D.Flash[D.K.CorruptAt] ^= 0x01;
+                        D.K.CorruptAt = -1;
+                    }
+                    return Result();
                 }
                 bool ends = Slot0RunsUnlock() || D.K.MidRoutine;
                 if (Slot0RunsUnlock() && !D.K.MidRoutine) D.Flag = true;
@@ -476,7 +546,7 @@ static void Reset(int rev, const char* image, bool fixWord, bool cd, Knobs k = K
     g_handles.clear();
     g_now = 0;
     // A new session: the check's state is per run of the tool.
-    s_hitChecked = 0; s_hitVerified = 0;
+    s_hitChecked = 0; s_hitVerified = 0; s_hitFlashKey = 0; s_hitOrigValid = 0;
 }
 
 static void Expect(bool ok, const char* what)
@@ -497,7 +567,11 @@ static std::vector<std::string> g_steps;
 static void OnProgress(HITACHI_STEP step)
 {
     g_steps.push_back(std::string(step == HITACHI_STEP_CD_EJECTED ? "ejected" :
-                                  step == HITACHI_STEP_UNLOCKED ? "unlocked" : "?") +
+                                  step == HITACHI_STEP_UNLOCKED ? "unlocked" :
+                                  step == HITACHI_STEP_FLASH_READ ? "flash read" :
+                                  step == HITACHI_STEP_FLASH_TEST ? "flash test" :
+                                  step == HITACHI_STEP_FLASH_WRITE ? "flash write" :
+                                  step == HITACHI_STEP_FLASH_VERIFY ? "flash verify" : "?") +
                       " after " + D.LastCdb.substr(0, 17));
 }
 
@@ -594,6 +668,53 @@ static int TryPair()
     int st = DvdPair_PairConnectedDrive(DVDP_ODD_AUTO);
     printf("    pair: %08X, key writes %d\n", (unsigned)st, D.KeyWrites - before);
     return D.KeyWrites - before;
+}
+
+// Pairing a 0032-0059 CFW drive: what DoPair does, with the sector writes the stub ran.
+static int PairCfw(HITACHI_KEY_WRITE* w)
+{
+    g_steps.clear();
+    D.SectorWrites.clear();
+    Odd_SetHitachiProgress(OnProgress);
+    Odd_ClearLastError();
+    int st = DvdPair_PairConnectedDrive(DVDP_ODD_AUTO);
+    Odd_SetHitachiProgress(0);
+    Odd_GetHitachiKeyWrite(w);
+    printf("    pair: %08X, step \"%s\", sector writes %d, already set %d, BB/30 writes %d, ran on:",
+           (unsigned)st, w->FailedStep ? w->FailedStep : "-", w->SectorsWritten, w->AlreadySet,
+           D.KeyWrites);
+    for (size_t i = 0; i < D.SectorWrites.size(); ++i) printf(" %05X", D.SectorWrites[i]);
+    printf("\n");
+    return st;
+}
+
+// The flash is `before`, with the console's key (XeKeysGetKey stub: 16 x 0x5A) at 0x4F00 if asked.
+static bool FlashIs(const std::vector<unsigned char>& before, bool withKey)
+{
+    std::vector<unsigned char> want = before;
+    if (withKey) memset(&want[0x4F00], 0x5A, 16);
+    return D.Flash == want;
+}
+
+static bool WritesWere(const std::vector<unsigned>& want)
+{
+    return D.SectorWrites == want;
+}
+
+// Progress step names, without the command each came after.
+static std::string StepNames()
+{
+    std::string s;
+    for (size_t i = 0; i < g_steps.size(); ++i)
+        s += (i ? ", " : "") + g_steps[i].substr(0, g_steps[i].find(" after"));
+    return s;
+}
+
+static int IndexSince(size_t from, const char* prefix)
+{
+    for (size_t i = from; i < D.Log.size(); ++i)
+        if (D.Log[i].compare(0, strlen(prefix), prefix) == 0) return (int)i;
+    return -1;
 }
 
 int main(int argc, char** argv)
@@ -766,6 +887,128 @@ int main(int argc, char** argv)
         Expect(!stop, "no STOP: the sequence tested on 0047 drives");
     }
     Expect(TryPair() == 2, "key written");
+
+    // ---- 0032-0059 custom firmware: JungleFlasher's sector write ----
+    const std::vector<unsigned> kTestKey = { 0x3F000, 0x3F000, 0x4000 };
+    HITACHI_KEY_WRITE w;
+    std::vector<unsigned char> before;
+    int st;
+
+    printf("0047 stock: BB/30 as before\n");
+    Reset(47, "orig47.bin", true, false);
+    c = RunCheck(v);
+    Expect(c.Result == HITACHI_FW_STOCK && c.Fingerprint == 1 && !c.FlashKeyWrite && c.PairAllowed,
+           "STOCK, fingerprint matches, BB/30 path");
+    Expect(TryPair() == 2 && D.SectorWrites.empty() && !D.Hung, "BB/30 unlock + set, no sector write");
+
+    printf("model check: BB/30 on LT+ 2.0 0047 bricks the fake drive\n");
+    Reset(47, "LTPlus-47-2.0.bin", false, false);
+    c = RunCheck(v);
+    s_hitFlashKey = 0;                                   // force the old path
+    TryPair();
+    Expect(D.KeyWrites >= 1 && D.Hung, "stealth code erased: stops answering");
+
+    printf("0047 LT+ 2.0 (stealth): key written the JungleFlasher way, never BB/30\n");
+    Reset(47, "LTPlus-47-2.0.bin", false, false);
+    before = D.Flash;
+    c = RunCheck(v);
+    Expect(c.Result == HITACHI_FW_CUSTOM && c.Fingerprint == 1 && c.FlashKeyWrite && c.PairAllowed,
+           "CUSTOM, fingerprint matches, pairs by sector write");
+    mark = D.Log.size();
+    st = PairCfw(&w);
+    Expect(st == 0 && w.Used && !w.FailedStep && w.SectorsWritten == 3 && !w.AlreadySet,
+           "written and read back: 3 sector writes");
+    Expect(D.KeyWrites == 0 && !D.Hung, "no BB/30, drive still answering");
+    Expect(WritesWere(kTestKey), "test sector, its restore, then the key's sector");
+    Expect(FlashIs(before, true), "flash = before + the key at 0x4F00 (0x5000 code, record, vendor block kept)");
+    {
+        int stop = IndexSince(mark, "1B 00 00 00 00 00"), poke = IndexSince(mark, "E7 48 49 54 CC");
+        Expect(stop >= 0 && poke > stop, "JungleFlasher's STOP, then its unlock");
+    }
+    Expect(SentLast("E7 48 49 54 01"), "ends with disable execute + the flags read, as the check");
+    Expect(StepNames() == "flash read, flash test, flash write, flash verify", "progress: read, test, write, verify");
+    Expect(!D.Exec, "execute mode off at the end");
+
+    printf("0059 LT+ 2.0 (stealth)\n");
+    Reset(59, "LTPlus-59-2.0.bin", false, false);
+    before = D.Flash;
+    c = RunCheck(v);
+    Expect(c.Result == HITACHI_FW_CUSTOM && c.FlashKeyWrite && c.PairAllowed, "CUSTOM, pairs by sector write");
+    st = PairCfw(&w);
+    Expect(st == 0 && D.KeyWrites == 0 && WritesWere(kTestKey) && FlashIs(before, true) && !D.Hung,
+           "written, read back, no BB/30");
+
+    printf("0047 LT+ 2.0, the flash already holds the console's key\n");
+    Reset(47, "LTPlus-47-2.0.bin", false, false);
+    memset(&D.Flash[0x4F00], 0x5A, 16);
+    before = D.Flash;
+    c = RunCheck(v);
+    st = PairCfw(&w);
+    Expect(st == 0 && w.AlreadySet && w.SectorsWritten == 0 && D.SectorWrites.empty() &&
+           FlashIs(before, false), "nothing written, no stability test");
+
+    printf("0047 LT+ 2.0, sector writes don't take, then a retry that works\n");
+    k = Knobs(); k.WriteIgnored = true;
+    Reset(47, "LTPlus-47-2.0.bin", false, false, k);
+    before = D.Flash;
+    c = RunCheck(v);
+    st = PairCfw(&w);
+    Expect((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_VERIFY_FAILED && w.FailedStep &&
+           !strcmp(w.FailedStep, "stability test read-back (sector 3F000)") && w.SectorsWritten == 1 &&
+           WritesWere({ 0x3F000 }) && FlashIs(before, false), "stopped at the stability test, key sector untouched");
+    D.K.WriteIgnored = false;
+    st = PairCfw(&w);
+    Expect(st == 0 && WritesWere(kTestKey) && FlashIs(before, true), "retry: written and read back");
+
+    printf("0047 LT+ 2.0, the key sector's write flips a vendor-block byte, then a retry\n");
+    k = Knobs(); k.CorruptAt = 0x4F90;
+    Reset(47, "LTPlus-47-2.0.bin", false, false, k);
+    before = D.Flash;
+    c = RunCheck(v);
+    st = PairCfw(&w);
+    Expect((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_VERIFY_FAILED && w.FailedStep &&
+           !strcmp(w.FailedStep, "read-back compare (whole flash)") && WritesWere(kTestKey),
+           "the final read-back catches it");
+    Expect(D.Flash[0x4F90] != before[0x4F90], "(the byte is wrong in the flash)");
+    st = PairCfw(&w);
+    Expect(st == 0 && WritesWere(kTestKey) && FlashIs(before, true),
+           "retry rebuilds from the first read: vendor block restored");
+
+    printf("0047 LT+ 2.0, a code byte changes between the check and pairing\n");
+    Reset(47, "LTPlus-47-2.0.bin", false, false);
+    c = RunCheck(v);
+    D.Flash[0x20000] ^= 0x01;
+    before = D.Flash;
+    st = PairCfw(&w);
+    Expect((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_DUMP_MISMATCH && w.FailedStep &&
+           !strcmp(w.FailedStep, "compare with the firmware check's read") && w.SectorsWritten == 0 &&
+           D.SectorWrites.empty() && FlashIs(before, false), "refused, nothing written");
+
+    printf("0047 custom firmware JungleFlasher's fingerprint doesn't know\n");
+    Reset(47, "LTPlus-47-2.0.bin", false, false);
+    D.Flash[0x10000] ^= 0x01;
+    before = D.Flash;
+    c = RunCheck(v);
+    Expect(c.Result == HITACHI_FW_CUSTOM && c.Fingerprint == 0 && !c.FlashKeyWrite && !c.PairAllowed,
+           "CUSTOM, fingerprint differs: not offered");
+    st = PairCfw(&w);
+    Expect((unsigned)st == (unsigned)DVDP_STATUS_HITACHI_UNVERIFIED && D.SectorWrites.empty() &&
+           D.KeyWrites == 0 && FlashIs(before, false), "refused, nothing written");
+
+    printf("0047 LT+ 2.0, the drive stops answering during a sector write\n");
+    k = Knobs(); k.WriteHang = true;
+    Reset(47, "LTPlus-47-2.0.bin", false, false, k);
+    before = D.Flash;
+    c = RunCheck(v);
+    st = PairCfw(&w);
+    Expect((unsigned)st == 0xC000016Bu && w.FailedStep && !strcmp(w.FailedStep, "run sector write (E7 3B 07)") &&
+           WritesWere({ 0x3F000 }) && SentLast(kRun), "timeout, nothing sent after it");
+    {
+        bool rest = true;
+        for (size_t o = 0; o < 0x40000; ++o)
+            if ((o < 0x3F000 || o >= 0x40000) && D.Flash[o] != before[o]) rest = false;
+        Expect(rest, "only the test sector was touched (0x5000 code and key sector intact)");
+    }
 
     printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "all passed", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

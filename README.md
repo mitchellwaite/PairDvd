@@ -4,7 +4,7 @@ A text-mode Xbox 360 app that pairs a DVD drive to the console, so drives can be
 
 > [!WARNING]
 > This has been tested on a console with MTK based drives (Samsung, BenQ, LiteOn) and on
-> Hitachi GDR-3120L drives. MTK based drives seem to be fine, and Hitachi 78/79 drives seem to be fine, but Hitachi 32 through 59 drives *will brick* if they're running stealth firmware. The tool reads the firmware on those drives (and on 0078) when it starts, and won't pair a 32–59 drive that isn't running stock firmware. See the "Hitachi Firmware Safety" section below.
+> Hitachi GDR-3120L drives. MTK based drives seem to be fine, and Hitachi 78/79 drives seem to be fine, but Hitachi 32 through 59 drives *will brick* if they're running stealth firmware and get the drive's own key-write command. The tool reads the firmware on those drives (and on 0078) when it starts, and only sends that command to stock firmware. On custom firmware it writes the key into the drive's flash the way JungleFlasher's Manual Spoof does instead; that path hasn't been run on a real drive yet. See the "Hitachi Firmware Safety" section below.
 
 **This only works on consoles with a patched hypervisor that allows access to the DVD key**. A stock hypervisor refuses to hand out the key (`0xC8000002`): the main screen then shows `DVD key: NOT READABLE` and doesn't offer pairing.
 
@@ -45,8 +45,8 @@ read, the line says `NOT READABLE` with the error, and pairing isn't offered.
   open and, if so, closes it and reboots once the drive reports it closed (booting with the tray
   part open can start the drive's firmware in an odd mode). Other drives reboot at once. After a
   failed pairing it only offers A = retry (no reboot). Not offered if the console's DVD key
-  can't be read, with a disc in the drive, without a drive, or on a Hitachi `0032`–`0059` that
-  isn't running stock firmware (see below).
+  can't be read, with a disc in the drive, without a drive, or on a Hitachi `0032`–`0059` whose
+  firmware it can't pair (see below).
 - **BACK** — return to the dashboard (no reboot).
 
 X still reads and prints the drive's current key, for testing, but isn't listed: the drives
@@ -56,7 +56,7 @@ tried so far reject the request (`0xC0000010`), which doesn't mean they can't be
 
 | Manufacturer | Model | Firmware revisions | Pairing path |
 |---|---|---|---|
-| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD (See table below for safety ) |
+| Hitachi-LG | GDR3120L | `0027` `0032` `0036` `0037` `0040` `0046` `0047` `0058` `0059` `0061` `0078` `0079` | OLD; custom firmware on `0032`–`0059`: JungleFlasher's flash write (see below) |
 | Hitachi-LG | DL10N | `0500` `0502` | Asks: OLD or NEW |
 | Samsung | TS-H943A | `ms25` `ms28` | OLD |
 | BenQ | VAD6038 | `6243` `6493` `0442` `0443` | OLD (every revision) |
@@ -80,7 +80,9 @@ On the main screen, for a GDR3120L on `0032`, `0036`, `0040`, `0046`, `0047`, `0
 - `STOCK, checksum WRONG` (with the checksum word and sum) if the code is stock but the checksum word is zero (the check disabled) or doesn't add up.
 - `check FAILED` with the step and the drive's error if the read didn't work.
 
-On `0032`–`0059` it pairs **only stock firmware with a correct checksum**, and only once the drive has left upload ("execute") mode again. On custom firmware "A = Pair" isn't offered, even for the custom builds marked safe in the table below, and the tool says:
+On `0032`–`0059` the drive's own key write (`BB/30`) goes **only to stock firmware with a correct checksum**, and only once the drive has left upload ("execute") mode again. Custom firmware never gets it, even the builds marked safe in the table below. Instead the `Firmware:` line reads `CUSTOM (key written the JungleFlasher way)`, and A writes the key into the flash as JungleFlasher's Manual Spoof does (see "Pairing custom firmware" below).
+
+That needs JungleFlasher's revision fingerprint to match: JungleFlasher won't write to a drive whose code it doesn't recognize, and neither does the tool. Stock and every iXtreme LT+ 2.0 build match; other custom builds weren't checked. If it doesn't match, A isn't offered and the tool says:
 
 ```
 Custom firmware detected on Hitachi affected by the ixtreme
@@ -88,7 +90,22 @@ set key bug. Please restore to stock firmware before
 attempting to use PairDvd
 ```
 
-Restore stock firmware with JungleFlasher first; for a wrong checksum, use JungleFlasher's Fix Checksum.
+For a wrong checksum A isn't offered either: use JungleFlasher's Fix Checksum first.
+
+### Pairing custom firmware (`0032`–`0059`)
+
+The drive's key write erases `0x4000`–`0x5FFF`, which takes the stealth code with it. JungleFlasher's Manual Spoof doesn't use that command: it reads the flash, changes the key in its copy, and rewrites only the 4 KB sector that changed (`0x4000`–`0x4FFF`) with its own uploaded flash routine. The stealth code at `0x5000` is never erased. The tool sends JungleFlasher's commands and code, in its order:
+
+1. STOP, then 7 s; the unlock (`0046`–`0059`).
+2. `Reading the drive's flash, please wait...`: the whole 256 KB, as for the check. It must give JungleFlasher's fingerprint for the revision and match what the check read.
+3. The console's key goes into the copy at `0x4F00`; only that sector may now differ. If the drive already holds the key, nothing is written.
+4. `Testing a flash write (sector 3F000)...`: JungleFlasher's stability test writes a test string to an unused sector, reads it back, then restores the sector.
+5. `Writing the key (sector 4000)...`: the record, the key and the vendor block, as read from the drive.
+6. `Reading the flash back, please wait...`: the whole flash again, compared with what should be there.
+
+The flash routine never reports an error, so the read-back is the only proof the key went in. A retry always rebuilds the sector from the first read, never from a half-written one. The only flash chips seen on these drives are SST parts, which have 4 KB sectors; JungleFlasher's routine relies on that too.
+
+This path has only been tested against the off-console fake drive (`tools/fakedrive`), not on a real drive yet.
 
 On `0078` and `0079` the key write is safe with every known firmware, so the check only reports what it finds: A is offered on custom firmware too. As JungleFlasher does, the tool leaves them in upload mode after the read: the key write works the same in that mode, and the 360 kernel leaves them in it too after an XGD3 disc. A is hidden only if the drive stopped answering during the check. (`HIT_78_79_CHECK` in `DvdPair.cpp` switches both off; they then show as `Firmware: known-good` and pair like any other safe drive.) A custom `0078`/`0079` shows as `Firmware: CUSTOM (Pairing safe on 78/79)`. The `0079` check and pairing after it have worked on a real drive; `0078` hasn't been tried yet.
 
@@ -106,7 +123,7 @@ Not checked:
 
 ### Which firmware bricks
 
-The table below shows which firmware the key write bricks.
+The table below shows which firmware the drive's own key write (`BB/30`) bricks. The tool sends it only to stock firmware on `0032`–`0059` (any firmware on `0078`/`0079`); custom firmware on `0032`–`0059` gets JungleFlasher's flash write instead.
 
 ✅ safe · ❌ bricks the drive · — no release for that revision
 

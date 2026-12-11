@@ -373,17 +373,29 @@ static DVDP_STATUS OddAuthenticateKey(void* handle, const unsigned char key[DVDP
 //==============================================================================
 
 static int HitWriteAllowed(const DVD_DRIVE_INFO* di);
+static int HitUseSectorWrite(const DVD_DRIVE_INFO* di);
+static DVDP_STATUS HitPairByFlash(const DVD_DRIVE_INFO* di,
+                                  const unsigned char key[DVDP_DVD_KEY_SIZE]);
+static HITACHI_KEY_WRITE s_hitKeyWrite;
 
 DVDP_STATUS Odd_SetDriveKeyMethod(const unsigned char key[DVDP_DVD_KEY_SIZE],
                                   DVDP_ODD_METHOD method)
 {
     // Never write to a covered GDR3120L the firmware check didn't pass.
+    memset(&s_hitKeyWrite, 0, sizeof(s_hitKeyWrite));
     DVD_DRIVE_INFO di;
     DVDP_STATUS st = Odd_DetectDrive(&di);
     if (!DVDP_SUCCESS(st))
         return st;
     if (!HitWriteAllowed(&di))
         return DVDP_STATUS_HITACHI_UNVERIFIED;
+
+    // 0032-0059 custom firmware: JungleFlasher's sector write, never BB/30 (user). Key only, so
+    // the method doesn't apply.
+    if (HitUseSectorWrite(&di)) {
+        s_hitKeyWrite.Used = 1;
+        return HitPairByFlash(&di, key);
+    }
 
     void* h = 0;
     st = OddOpen(&h);
@@ -556,7 +568,7 @@ DVDP_STATUS Odd_DetectDrive(DVD_DRIVE_INFO* outInfo)
 //==============================================================================
 
 #define HIT_CHUNK        0x400
-#define HIT_READ_LO      0x5000     // 0x0000-0x4FFF (boot, key sector) never read
+#define HIT_READ_LO      0x5000     // the check doesn't read 0x0000-0x4FFF (boot, key sector)
 #define HIT_READ_HI      0x3E800
 #define HIT_CK_LO        0x6000     // checksummed range (sum 0 on stock)
 #define HIT_CK_WORD      0x3E7FC    // 0 = check disabled (modified firmware)
@@ -571,8 +583,11 @@ typedef struct _HIT_GROUP {
     const unsigned char* Unlock;       // 12-byte unlock routine, or 0
     unsigned short       ExecFlag;     // RAM byte, execute-mode bit 0x08; 0 = no RAM read
     unsigned short       UnlockFlag;   // RAM byte, unlock bit 0x10, or 0
-    int                  KeyWriteRisk; // 1: stealth CFW exists, pair stock only
+    int                  KeyWriteRisk; // 1: stealth CFW exists: BB/30 on stock only, CFW gets the
+                                       //    sector write
     const char*          DiscRev;      // revision needing the 79 Unlock CD, or 0
+    unsigned short       CmdPhase;     // RAM cmd_phase: the sector-write stub sets it to 4 to end
+                                       // its command (+64 in the stub)
 } HIT_GROUP;
 
 // - ExecFlag: the MODE SELECT upload handler's bclr 0x08 [orig32 @0x90026C7D, orig40 @0x90026F99,
@@ -586,15 +601,18 @@ typedef struct _HIT_GROUP {
 //     [vendor_upload_start_r79 @0x90029FE0].
 //   - Key write safe on every build: result only reported. Left in execute mode.
 // - HIT_78_79_CHECK 0: 0078/0079 unchecked (known-good). On since 2026-12-11 (user).
+// - CmdPhase: JungleFlasher's +64 byte per group, high byte 0x06 [method_404: 32 -> D5,
+//   36 -> D1, 47 -> D9, 59 -> DD, 79 -> F1]; cmd_phase in ixtreme-hitachi src/memory.inc.
+//   0078/0079 never get the sector write (BB/30 is safe there).
 #define HIT_78_79_CHECK 1
 
 static const HIT_GROUP kHitGroups[] = {
-    { {"0032", "0040"}, "0032/0040", kHitRead32, 0,            0x059A, 0,      1, 0 },
-    { {"0036", 0      }, "0036",      kHitRead36, 0,            0x0596, 0,      1, 0 },
-    { {"0046", "0047"}, "0046/0047", kHitRead47, kHitUnlock47, 0x059E, 0x05A5, 1, 0 },
-    { {"0058", "0059"}, "0058/0059", kHitRead59, kHitUnlock59, 0x05A2, 0x05A9, 1, 0 },
+    { {"0032", "0040"}, "0032/0040", kHitRead32, 0,            0x059A, 0,      1, 0,      0x06D5 },
+    { {"0036", 0      }, "0036",      kHitRead36, 0,            0x0596, 0,      1, 0,      0x06D1 },
+    { {"0046", "0047"}, "0046/0047", kHitRead47, kHitUnlock47, 0x059E, 0x05A5, 1, 0,      0x06D9 },
+    { {"0058", "0059"}, "0058/0059", kHitRead59, kHitUnlock59, 0x05A2, 0x05A9, 1, 0,      0x06DD },
 #if HIT_78_79_CHECK
-    { {"0078", "0079"}, "0078/0079", kHitRead79, 0,            0,      0,      0, "0079" },
+    { {"0078", "0079"}, "0078/0079", kHitRead79, 0,            0,      0,      0, "0079", 0x06F1 },
 #endif
 };
 
@@ -614,7 +632,9 @@ static void HitProgress(HITACHI_STEP step)
 // Last check this session: gates pairing (HitWriteAllowed).
 static int  s_hitChecked;
 static int  s_hitVerified;      // PairAllowed
+static int  s_hitFlashKey;      // FlashKeyWrite: pair with JungleFlasher's sector write
 static char s_hitRevision[5];
+static int  s_hitOrigValid;     // s_hitOrig holds the first pairing read since the check
 
 // Chunks are read straight into this.
 static __declspec(align(128)) unsigned char s_hitFlash[0x40000];
@@ -1088,22 +1108,25 @@ static int HitAllFill(const unsigned char* p, unsigned long length)
     return 1;
 }
 
-// Read 0x5000-0x3E7FF, one upload + run per 1 KB chunk. [JungleFlasher method_396]
+// Read [lo, hi) into dest + offset, one upload + run per 1 KB chunk. [JungleFlasher method_396]
+// - Check: 0x5000-0x3E7FF. Custom-firmware key write: 0x00000-0x3FFFF, and 0x3F000-0x3FFFF.
 // - First upload: whole routine; then only its first 20 bytes (the parameters), as JungleFlasher.
+//   Each call starts with the whole routine (a sector write replaces it at 0x80000000).
 // - Stops at the first rejected upload or run (JungleFlasher doesn't).
 // - s_hitChunksRead > 0 on 0079 proves the unlock flag.
 // - The unlock log keeps the first chunk's two commands.
 static int s_hitChunksRead;
 
-static DVDP_STATUS HitReadFlash(void* h, const HIT_GROUP* g, const char** failedStep)
+static DVDP_STATUS HitReadRange(void* h, const HIT_GROUP* g, unsigned char* dest,
+                                unsigned long lo, unsigned long hi, const char** failedStep)
 {
     static __declspec(align(4)) unsigned char code[384];
     memcpy(code, g->Read, sizeof(code));
     PutLE32(code + 2, HIT_CHUNK);
 
-    const int total = (HIT_READ_HI - HIT_READ_LO) / HIT_CHUNK;
+    const int total = (int)((hi - lo) / HIT_CHUNK);
     unsigned long sendLength = sizeof(code);
-    unsigned long offset = HIT_READ_LO;
+    unsigned long offset = lo;
     DVDP_STATUS st = 0;
     int logged = s_logOn;
     s_hitChunksRead = 0;
@@ -1111,14 +1134,14 @@ static DVDP_STATUS HitReadFlash(void* h, const HIT_GROUP* g, const char** failed
     for (int n = 0; n < total; ++n) {
         if (n == 1)
             s_logOn = 0;
-        offset = HIT_READ_LO + (unsigned long)n * HIT_CHUNK;
+        offset = lo + (unsigned long)n * HIT_CHUNK;
         PutLE32(code + 11, HIT_FLASH_WINDOW + offset);
         st = HitUpload(h, code, sendLength);
         if (!DVDP_SUCCESS(st)) { *failedStep = "upload read routine (E7 3B 06)"; break; }
-        memset(s_hitFlash + offset, 0x30, HIT_CHUNK);   // JungleFlasher's fill
-        st = HitExecute(h, s_hitFlash + offset, HIT_CHUNK);
+        memset(dest + offset, 0x30, HIT_CHUNK);         // JungleFlasher's fill
+        st = HitExecute(h, dest + offset, HIT_CHUNK);
         if (!DVDP_SUCCESS(st)) { *failedStep = "run read routine (E7 3B 07)"; break; }
-        if (HitAllFill(s_hitFlash + offset, HIT_CHUNK)) {
+        if (HitAllFill(dest + offset, HIT_CHUNK)) {
             st = (DVDP_STATUS)0xC0000185L;                // STATUS_IO_DEVICE_ERROR
             *failedStep = "read routine returned no data";
             break;
@@ -1171,6 +1194,21 @@ static void HitClassify(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out)
         out->Result = HITACHI_FW_STOCK;
 }
 
+// JungleFlasher's revision fingerprint: 0 - the u32 LE sum of 0xB000-0x1AFF8 [method_374]. It
+// won't write unless the dump gives its revision's value [method_367, "Drive rev undetermined,
+// Aborting!"]. 1 match, 0 no match, -1 no value for the revision.
+static int HitFingerprintMatches(const char* revision, const unsigned char* image)
+{
+    unsigned long sum = 0;
+    for (unsigned long o = 0xB000; o < 0x1AFFC; o += 4)
+        sum += GetLE32(image + o);
+    unsigned long value = 0UL - sum;
+    for (int i = 0; i < (int)(sizeof(kHitFingerprint) / sizeof(kHitFingerprint[0])); ++i)
+        if (!strncmp(revision, kHitFingerprint[i].Revision, 4))
+            return value == kHitFingerprint[i].Value;
+    return -1;
+}
+
 DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK* out)
 {
     memset(out, 0, sizeof(*out));
@@ -1178,8 +1216,11 @@ DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK*
     out->Result      = HITACHI_FW_READ_FAILED;
     out->UnlockBit   = -1;
     out->ExecuteMode = -1;
+    out->Fingerprint = -1;
     s_hitChecked  = 1;
     s_hitVerified = 0;
+    s_hitFlashKey = 0;
+    s_hitOrigValid = 0;
     memcpy(s_hitRevision, di->Revision, sizeof(s_hitRevision));
 
     const HIT_GROUP* g = HitFindGroup(di);
@@ -1248,7 +1289,7 @@ DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK*
     }
     if (!failed) {
         execMaybeOn = 1;                                  // each 3B 06 turns it on
-        st = HitReadFlash(h, g, &failed);
+        st = HitReadRange(h, g, s_hitFlash, HIT_READ_LO, HIT_READ_HI, &failed);
         if (needsDisc && s_hitChunksRead > 0) {
             out->UnlockBit = 1;
             uploadsTaken = 1;
@@ -1292,21 +1333,31 @@ DVDP_STATUS Odd_CheckHitachiFirmware(const DVD_DRIVE_INFO* di, HITACHI_FW_CHECK*
         out->Status = st;
     } else {
         HitClassify(di, out);
+        if (g->KeyWriteRisk)
+            out->Fingerprint = HitFingerprintMatches(di->Revision, s_hitFlash);
         DVDP_TRACE("  [trace] Hitachi check: result %d, stock code %d, 0x5000 erased %d, "
-                   "word 0x%08lX, sum 0x%08lX\n", out->Result, out->StockCode, out->ParamErased,
-                   out->ChecksumWord, out->ChecksumSum);
+                   "word 0x%08lX, sum 0x%08lX, fingerprint %d\n", out->Result, out->StockCode,
+                   out->ParamErased, out->ChecksumWord, out->ChecksumSum, out->Fingerprint);
     }
 
-    // - 0032-0059: STOCK with execute mode read back off.
+    // - 0032-0059 STOCK: BB/30, with execute mode read back off.
+    // - 0032-0059 CUSTOM: never BB/30; JungleFlasher's sector write (user, 2026-12-11), if its
+    //   fingerprint check passes. It doesn't need execute mode off; the flags read back shows the
+    //   drive still answered.
     // - 0078/0079: any result, unless the drive stopped answering (power cycle).
     //   The key write works in execute mode: MODE SELECT only skips its length checks
     //   [orig78/79-4b00 @0x90025D05]; page 3B -> key_write_handler, which tests neither mode
     //   [mode_select_apply @0x90025D81]. Paired that way in run 11.
-    if (g->KeyWriteRisk)
-        out->PairAllowed = (out->Result == HITACHI_FW_STOCK && out->ExecuteMode == 0);
-    else
+    if (g->KeyWriteRisk) {
+        out->FlashKeyWrite = (out->Result == HITACHI_FW_CUSTOM && out->Fingerprint == 1 &&
+                              out->ExecuteMode >= 0);
+        out->PairAllowed = (out->Result == HITACHI_FW_STOCK && out->ExecuteMode == 0) ||
+                           out->FlashKeyWrite;
+    } else {
         out->PairAllowed = !hung;
+    }
     s_hitVerified = out->PairAllowed;
+    s_hitFlashKey = out->FlashKeyWrite;
     return failed ? st : 0;
 }
 
@@ -1319,6 +1370,257 @@ static int HitWriteAllowed(const DVD_DRIVE_INFO* di)
     if (!s_hitChecked)
         return !g || Odd_HitachiCheckNeedsDisc(di);
     return s_hitVerified && !strncmp(s_hitRevision, di->Revision, 4);
+}
+
+//==============================================================================
+// 0032-0059 custom firmware: the key goes into the flash the way JungleFlasher 0.1.96's Manual
+// Spoof writes it ("Flashing Keys to", Form1.method_364 with int_14 == 1), never with BB/30
+// (user, 2026-12-11: "I don't want to use the stock DVD pairing routine on custom firmware, but
+// the way JungleFlasher does it is fine").
+// - BB/30 erases 0x4000-0x5FFF, where stealth CFW keeps code (HITACHI.md). This erases and
+//   rewrites the 4 KB sector 0x4000-0x4FFF only: record, key (0x4F00), vendor block, as read.
+//   SST parts (the only ones seen on these drives, user) have 4 KB sectors: 0x5000 is untouched.
+// - JungleFlasher's steps: STOP + 7 s, unlock (0046-0059), read 0x00000-0x3FFFF, revision
+//   fingerprint, key into the image, 4 KB sector diff, stability test on 0x3F000 (write its test
+//   string, read the sector back, restore it), write the changed sectors, read everything back
+//   and compare. Its "continue?" prompt after the test isn't asked: A was the go-ahead.
+// - The tool's own, host side only (no extra commands before the write):
+//   - the read must match the check's read of 0x5000-0x3E7FF;
+//   - the image is built from the first read since the check, so a retry never takes a
+//     half-written sector as its base; only 0x4000, or 0x3F000 left by a failed test, may differ;
+//   - if the key is already there, nothing is written (no stability test either);
+//   - a ready wait first, and afterwards, as after the check, disable execute and read the flags.
+// - The key's bytes never go to the trace.
+//==============================================================================
+
+#define HIT_FLASH_SIZE   0x40000UL
+#define HIT_SECTOR       0x1000UL
+#define HIT_KEY_SECTOR   0x4000UL
+#define HIT_KEY_SLOT     0x4F00UL       // 0032-0059 [orig47 key_slot; hitachi_fw.py key_offset]
+#define HIT_TEST_SECTOR  0x3F000UL      // JungleFlasher's stability-test sector (0x9003F000)
+#define HIT_TEST_STRING  0x3F030UL      // where its test string goes (258096)
+#define HIT_FLASH_CPU    0x90000000UL   // the flash as the drive's CPU addresses it
+#define HIT_WRITE_DATA   2182           // stub + erase + program routines
+#define HIT_WRITE_LENGTH (HIT_WRITE_DATA + HIT_SECTOR + 2)   // 6280: sector + checksum
+
+typedef char HIT_WRITE_layout_check[(sizeof(kHitWriteStub) + sizeof(kHitWriteErase) +
+                                     sizeof(kHitWriteProgram) == HIT_WRITE_DATA) ? 1 : -1];
+
+static __declspec(align(128)) unsigned char s_hitDump[0x40000];     // this attempt's reads
+static __declspec(align(128)) unsigned char s_hitOrig[0x40000];     // first read since the check
+static __declspec(align(128)) unsigned char s_hitTarget[0x40000];   // s_hitOrig + the key
+static __declspec(align(4))   unsigned char s_hitPayload[HIT_WRITE_LENGTH];
+
+void Odd_GetHitachiKeyWrite(HITACHI_KEY_WRITE* out)
+{
+    *out = s_hitKeyWrite;
+}
+
+// The check's verdict for this drive: CUSTOM 0032-0059 whose fingerprint matched.
+static int HitUseSectorWrite(const DVD_DRIVE_INFO* di)
+{
+    const HIT_GROUP* g = HitFindGroup(di);
+    return g && g->KeyWriteRisk && s_hitChecked && s_hitFlashKey &&
+           !strncmp(s_hitRevision, di->Revision, 4);
+}
+
+// FirmCrypt, as the chip stores words: each big-endian u32 XOR 0x8B8B8B8B, then bit kEnc[i] goes
+// to bit 31 - i. The drive's CPU undoes it on reads. [JungleFlasher method_391/method_32;
+// tools/hitachi_fw.py encrypt]
+static void HitEncrypt(const unsigned char* in, unsigned char* out, unsigned long length)
+{
+    static const unsigned char kEnc[32] = { 22,27,3,10,14,16,1,28,26,7,15,21,5,19,29,12,
+                                            2,11,24,20,13,18,4,30,9,17,23,0,6,31,8,25 };
+    for (unsigned long i = 0; i < length; i += 4) {
+        unsigned long v = ((unsigned long)in[i] << 24) | ((unsigned long)in[i + 1] << 16) |
+                          ((unsigned long)in[i + 2] << 8) | in[i + 3];
+        v ^= 0x8B8B8B8BUL;
+        unsigned long r = 0;
+        for (int b = 0; b < 32; ++b)
+            r = (r << 1) | ((v >> kEnc[b]) & 1);
+        PutBE32(out + i, r);
+    }
+}
+
+// Write one 4 KB sector (plaintext `sector`) at flash `offset`. [JungleFlasher method_404]
+// - Upload stub + routines + encrypted sector (3B 06, 6280 bytes), then run it (3B 07, no data).
+// - Good status says nothing about the flash (the stub never reports): the caller reads back.
+static DVDP_STATUS HitWriteSector(void* h, const HIT_GROUP* g, const unsigned char* sector,
+                                  unsigned long offset, const char** failedStep)
+{
+    unsigned char* p = s_hitPayload;
+    memset(p, 0, sizeof(s_hitPayload));
+    memcpy(p, kHitWriteStub, sizeof(kHitWriteStub));
+    PutLE32(p + 8,  HIT_FLASH_CPU + offset);            // erase: flash_target
+    PutLE32(p + 30, HIT_FLASH_CPU + offset);            // program: flash_target
+    PutLE32(p + 48, HIT_SECTOR);                        // program: flash_count
+    p[64] = (unsigned char)g->CmdPhase;                 // movbu d0,(cmd_phase)
+    p[65] = (unsigned char)(g->CmdPhase >> 8);
+    memcpy(p + sizeof(kHitWriteStub), kHitWriteErase, sizeof(kHitWriteErase));
+    memcpy(p + sizeof(kHitWriteStub) + sizeof(kHitWriteErase), kHitWriteProgram,
+           sizeof(kHitWriteProgram));
+    HitEncrypt(sector, p + HIT_WRITE_DATA, HIT_SECTOR);
+    DVDP_TRACE("  [trace] sector write 0x%05lX\n", offset);
+
+    DVDP_STATUS st = HitUpload(h, p, HIT_WRITE_LENGTH);
+    if (!DVDP_SUCCESS(st)) {
+        *failedStep = "upload sector write (E7 3B 06)";
+        return st;
+    }
+    ++s_hitKeyWrite.SectorsWritten;                     // from here the flash may change
+    st = HitRunBuffer(h);
+    if (!DVDP_SUCCESS(st))
+        *failedStep = "run sector write (E7 3B 07)";
+    return st;
+}
+
+static int HitSectorDiffers(const unsigned char* a, const unsigned char* b, unsigned long offset)
+{
+    return memcmp(a + offset, b + offset, HIT_SECTOR) != 0;
+}
+
+// JungleFlasher's Manual Spoof for the key only. Returns 0 once the key is in the flash and read
+// back; on failure *failedStep names the step.
+static DVDP_STATUS HitFlashKey(void** h, const HIT_GROUP* g, const DVD_DRIVE_INFO* di,
+                               const unsigned char key[DVDP_DVD_KEY_SIZE], const char** failedStep)
+{
+    const char* failed = 0;
+    DVDP_STATUS st = HitStopDisc(h);                    // [method_380]
+    if (!DVDP_SUCCESS(st))
+        failed = "stop the disc (1B)";
+    if (!failed && g->Unlock) {                         // [method_382 -> method_383]
+        st = HitUnlock(*h, g->Unlock);
+        if (!DVDP_SUCCESS(st))
+            failed = "unlock (E7 CC / 55 10 HL)";
+    }
+
+    // "Dumping Flash:" [method_393 -> method_396]
+    if (!failed) {
+        HitProgress(HITACHI_STEP_FLASH_READ);
+        st = HitReadRange(*h, g, s_hitDump, 0, HIT_FLASH_SIZE, &failed);
+    }
+    // [method_374, method_367]
+    if (!failed && HitFingerprintMatches(di->Revision, s_hitDump) != 1) {
+        st = DVDP_STATUS_HITACHI_DUMP_MISMATCH;
+        failed = "revision fingerprint (JungleFlasher's)";
+    }
+    if (!failed && !s_hitOrigValid) {
+        if (memcmp(s_hitDump + HIT_READ_LO, s_hitFlash + HIT_READ_LO, HIT_READ_HI - HIT_READ_LO)) {
+            st = DVDP_STATUS_HITACHI_DUMP_MISMATCH;
+            failed = "compare with the firmware check's read";
+        } else {
+            memcpy(s_hitOrig, s_hitDump, HIT_FLASH_SIZE);
+            s_hitOrigValid = 1;
+        }
+    }
+
+    // The key into the image, then the 4 KB sectors that differ [method_47 (key at +296),
+    // method_370]. JungleFlasher stops at more than 3; here only the key's sector, or the test
+    // sector after a failed test, may.
+    int differs[HIT_FLASH_SIZE / HIT_SECTOR];
+    int changed = 0;
+    if (!failed) {
+        memcpy(s_hitTarget, s_hitOrig, HIT_FLASH_SIZE);
+        memcpy(s_hitTarget + HIT_KEY_SLOT, key, DVDP_DVD_KEY_SIZE);
+        for (unsigned long o = 0; o < HIT_FLASH_SIZE; o += HIT_SECTOR) {
+            int d = HitSectorDiffers(s_hitDump, s_hitTarget, o);
+            differs[o / HIT_SECTOR] = d;
+            changed += d;
+            if (d && o != HIT_KEY_SECTOR && o != HIT_TEST_SECTOR) {
+                DVDP_TRACE("  [trace] sector 0x%05lX differs from the first read\n", o);
+                st = DVDP_STATUS_HITACHI_DUMP_MISMATCH;
+                failed = "compare with the first read (another sector changed)";
+                break;
+            }
+        }
+    }
+    if (!failed && changed == 0) {
+        s_hitKeyWrite.AlreadySet = 1;                   // nothing to write
+        *failedStep = 0;
+        return 0;
+    }
+
+    // "Flash Stability Test": the read's 0x3F000 with JungleFlasher's string at 0x3F030, read
+    // back ("Read back mis-compare, Restore Aborted"), then the sector restored. Restored from the
+    // first read (JungleFlasher restores what it just read).
+    static __declspec(align(4)) unsigned char test[HIT_SECTOR];
+    if (!failed) {
+        HitProgress(HITACHI_STEP_FLASH_TEST);
+        memcpy(test, s_hitDump + HIT_TEST_SECTOR, HIT_SECTOR);
+        memcpy(test + (HIT_TEST_STRING - HIT_TEST_SECTOR), kHitWriteTest, sizeof(kHitWriteTest));
+        st = HitWriteSector(*h, g, test, HIT_TEST_SECTOR, &failed);
+    }
+    if (!failed) {
+        st = HitReadRange(*h, g, s_hitDump, HIT_TEST_SECTOR, HIT_TEST_SECTOR + HIT_SECTOR, &failed);
+        if (!failed && memcmp(s_hitDump + HIT_TEST_SECTOR, test, HIT_SECTOR)) {
+            st = DVDP_STATUS_HITACHI_VERIFY_FAILED;
+            failed = "stability test read-back (sector 3F000)";
+        }
+    }
+    if (!failed)
+        st = HitWriteSector(*h, g, s_hitTarget + HIT_TEST_SECTOR, HIT_TEST_SECTOR, &failed);
+
+    // The changed sectors, in address order (JungleFlasher writes 0x3E000 first; it never
+    // changes here).
+    for (unsigned long o = 0; !failed && o < HIT_FLASH_SIZE; o += HIT_SECTOR) {
+        if (!differs[o / HIT_SECTOR])
+            continue;
+        if (o == HIT_KEY_SECTOR)
+            HitProgress(HITACHI_STEP_FLASH_WRITE);
+        st = HitWriteSector(*h, g, s_hitTarget + o, o, &failed);
+    }
+
+    // "Write verify test..": read everything back ("Read back mis-compare, Flash process has
+    // errors").
+    if (!failed) {
+        HitProgress(HITACHI_STEP_FLASH_VERIFY);
+        st = HitReadRange(*h, g, s_hitDump, 0, HIT_FLASH_SIZE, &failed);
+        if (!failed && memcmp(s_hitDump, s_hitTarget, HIT_FLASH_SIZE)) {
+            st = DVDP_STATUS_HITACHI_VERIFY_FAILED;
+            failed = "read-back compare (whole flash)";
+        }
+    }
+    *failedStep = failed;
+    return failed ? st : 0;
+}
+
+// Pair a CUSTOM 0032-0059 drive: ready wait, HitFlashKey, then disable execute and read the flags
+// back, as after the check (not after a timeout). The failed step's error stays the drive error.
+static DVDP_STATUS HitPairByFlash(const DVD_DRIVE_INFO* di,
+                                  const unsigned char key[DVDP_DVD_KEY_SIZE])
+{
+    const HIT_GROUP* g = HitFindGroup(di);
+    const char* failed = 0;
+    void* h = 0;
+    DVDP_STATUS st = OddOpen(&h);
+    if (!DVDP_SUCCESS(st)) {
+        s_hitKeyWrite.FailedStep = "open drive";
+        return st;
+    }
+    st = OddWaitReady(h);
+    if (!DVDP_SUCCESS(st))
+        failed = "wait for drive ready";
+    else
+        st = HitFlashKey(&h, g, di, key, &failed);
+
+    DVDP_DRIVE_ERROR stepError = s_lastError;
+    if ((unsigned)st != 0xC000016Bu && (h || DVDP_SUCCESS(HitReopen(&h)))) {
+        DVDP_STATUS cs = HitSendReopening(&h, HitDisableExecute);
+        DVDP_TRACE("  [trace] disable execute = 0x%08X\n", (unsigned)cs);
+        __declspec(align(4)) unsigned char ram[32];
+        memset(ram, 0, sizeof(ram));
+        cs = HitReadRam(h, HIT_FLAGS_ADDR, ram, sizeof(ram));
+        DVDP_TRACE("  [trace] flags read = 0x%08X: execute mode %d\n", (unsigned)cs,
+                   DVDP_SUCCESS(cs) ? (ram[g->ExecFlag - HIT_FLAGS_ADDR] & 0x08) != 0 : -1);
+        (void)cs;
+    }
+    s_lastError = stepError;
+    if (h)
+        NtClose(h);
+    s_hitKeyWrite.FailedStep = failed;
+    DVDP_TRACE("  [trace] key write: %s, %d sector write(s)%s\n", failed ? failed : "done",
+               s_hitKeyWrite.SectorsWritten, s_hitKeyWrite.AlreadySet ? ", key already set" : "");
+    return failed ? st : 0;
 }
 
 //==============================================================================
@@ -1462,6 +1764,7 @@ int Dvd_CloseTray(void)
 
 DVDP_STATUS DvdPair_PairConnectedDrive(DVDP_ODD_METHOD method)
 {
+    memset(&s_hitKeyWrite, 0, sizeof(s_hitKeyWrite));  // no stale report if refused early
     DVD_DRIVE_INFO di;
     DVDP_STATUS st = Odd_DetectDrive(&di);
     if (!DVDP_SUCCESS(st))

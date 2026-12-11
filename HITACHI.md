@@ -16,9 +16,11 @@ Both failures are on `0047`. A failure like this needs stealth firmware on the d
 `0047` handles the key write exactly like stock `0059` (see "Why `0059` and `0079` paired").
 The firmware on the two failed drives hasn't been confirmed yet: that needs a read of the
 flash chip. On a GDR3120L on `0032`–`0059` the tool now reads the drive's flash the way
-JungleFlasher does, on its main screen, and won't pair anything but stock firmware (see
-"Detecting custom firmware"). It reads `0078` the same way, and `0079` once JungleFlasher's 79
-Unlock CD has unlocked it, only to report what it finds (`HIT_78_79_CHECK`).
+JungleFlasher does, on its main screen, and sends `BB/30` only to stock firmware (see
+"Detecting custom firmware"). Custom firmware gets the key written into flash sector `0x4000`
+the way JungleFlasher's Manual Spoof writes it (see "Pairing custom firmware"); that path has
+only run against the fake drive so far. It reads `0078` the same way, and `0079` once
+JungleFlasher's 79 Unlock CD has unlocked it, only to report what it finds (`HIT_78_79_CHECK`).
 
 ## What the drive does with `BB/30`
 
@@ -206,10 +208,12 @@ code, not because it was busy.
 "Ram Upload" method (`Form1.method_396`, plus the `method_383` unlock), byte for byte. The
 drive-side code and the stock hashes are in `HitachiBlobs.h`. `main.cpp` runs it once, on the
 main screen, before the menu ("Reading the drive's firmware, please wait..."), and prints the
-verdict as the `Firmware:` line (`STOCK` or `CUSTOM`). On `0032`–`0059` "A = Pair" is only
-offered on stock firmware with a correct checksum; on custom firmware the tool prints "Custom
-firmware detected on Hitachi affected by the ixtreme set key bug. Please restore to stock
-firmware before attempting to use PairDvd" and offers only BACK.
+verdict as the `Firmware:` line (`STOCK` or `CUSTOM`). On `0032`–`0059`, stock firmware with a
+correct checksum pairs with `BB/30`, and custom firmware whose JungleFlasher fingerprint matches
+pairs with JungleFlasher's sector write (`Firmware: CUSTOM (key written the JungleFlasher way)`,
+see "Pairing custom firmware"). For other custom firmware the tool prints "Custom firmware
+detected on Hitachi affected by the ixtreme set key bug. Please restore to stock firmware before
+attempting to use PairDvd" and offers only BACK.
 
 **Covered:** JungleFlasher's groups `0032`/`0040`, `0036`, `0046`/`0047`, `0058`/`0059` and
 `0078`/`0079` (`0079` only with the 79 Unlock CD in the drive, below). `0027`, `0037` and `0061`
@@ -327,18 +331,25 @@ enable-all-commands, enable-flash-exe, direct read, `E7` RAM read/write and jump
 leaves `0078`/`0079` drives in this mode after every XGD3 disc. The `BB` handler doesn't test the
 Mode B flags. The key write has worked with the drive in Mode B on a `0079` (run 11).
 
-**Classification**, in order. Stealth and other custom firmware aren't told apart: PairDvd
-doesn't pair any custom firmware.
+**Classification**, in order. Stealth and other custom firmware aren't told apart: no custom
+firmware on `0032`–`0059` gets `BB/30`.
 
 | Result | Condition | Pairs on `0032`–`0059`? | Pairs on `0078`/`0079`? |
 |---|---|---|---|
-| Custom | SHA-1 of `0x6000`–`0x3E7FB` differs from JungleFlasher's stock image(s) for the revision, or anything but `0x74`/`0xFF` in `0x5000`–`0x5FFF` | no | yes |
-| Bad checksum | stock code, but the checksum word is `0` (check disabled) or the sum isn't `0` | no | yes |
-| Stock | stock code, word set and the sum is `0` | yes | yes |
+| Custom | SHA-1 of `0x6000`–`0x3E7FB` differs from JungleFlasher's stock image(s) for the revision, or anything but `0x74`/`0xFF` in `0x5000`–`0x5FFF` | with JungleFlasher's sector write, if its revision fingerprint matches | yes (`BB/30`) |
+| Bad checksum | stock code, but the checksum word is `0` (check disabled) or the sum isn't `0` | no | yes (`BB/30`) |
+| Stock | stock code, word set and the sum is `0` | yes (`BB/30`) | yes (`BB/30`) |
 
-On `0032`–`0059` pairing also needs execute mode read back clear. On `0078`/`0079` it's refused
-only when the check stopped on a timeout after Mode B: the drive isn't answering, so it waits for a
-power cycle.
+On `0032`–`0059`, `BB/30` also needs execute mode read back clear, and the sector write needs the
+flags read back at all (the drive still answered). On `0078`/`0079` pairing is refused only when
+the check stopped on a timeout after Mode B: the drive isn't answering, so it waits for a power
+cycle.
+
+The fingerprint is JungleFlasher's (`method_374`): `0 - ` the u32 LE sum of `0xB000`–`0x1AFF8`.
+It refuses to write ("Drive rev undetermined, Aborting!", `method_367`) unless the value is the
+revision's. The check computes it from its own read, so A is hidden up front for a build
+JungleFlasher wouldn't write to. Every stock image and every LT+ 2.0 build gives its revision's
+value; the older custom builds weren't checked.
 
 Stealth firmware always lands in Custom: its memcpy hook changes the main code, and its own code
 sits at `0x5000`.
@@ -404,6 +415,88 @@ position read.)
 `E7 'HIT' 01` is never sent to `0078`/`0079`. Where the play's audio lands in the drive's ring
 isn't known from the firmware, so the fake takes it from hardware runs 3–7.
 
+## Pairing custom firmware (`0032`–`0059`)
+
+Decided 2026-12-11 (user): "I don't want to use the stock DVD pairing routine on custom firmware,
+but the way JungleFlasher does it is fine." So custom firmware on `0032`–`0059` never gets
+`BB/30`; the key goes into the flash the way JungleFlasher 0.1.96's Manual Spoof writes it
+("Flashing Keys to", `Form1.method_364` with `int_14 == 1`). Code: `HitFlashKey` and
+`HitPairByFlash` in `DvdPair.cpp`, data in `HitachiBlobs.h`. **Not run on a real drive yet.**
+
+**What JungleFlasher does**, in order (Win32 "Ram Upload" method):
+
+1. STOP, and 7 s if it answered good (`method_380`); the `0046`/`0047`, `0058`/`0059` unlock
+   (`method_383`).
+2. Dump `0x00000`–`0x3FFFF` with the read routine (`method_396`), check the revision fingerprint
+   (`method_374`/`method_367`).
+3. Put the key into its copy of the image (`method_47`, drive type 2 = Hitachi: it writes back
+   its ID blocks, the key at the key offset and the checksum word as parsed, so a key-only change
+   leaves only the key's bytes different).
+4. Diff the dump and the image in 4 KB sectors (`method_370`); stop if more than 3 differ.
+5. Stability test: the dump's `0x3F000` with `"Jungle Flasher  was here test   flash"` at
+   `0x3F030`, written; `0x3F000` read back (4 × 1 KB) and compared ("Read back mis-compare,
+   Restore Aborted"); the sector restored from the dump. Then a "continue?" prompt.
+6. Write each differing sector (`method_403` → `method_404`); `0x3E000` (the checksum word's
+   sector) goes first when it's the last in the list.
+7. Dump everything again and compare ("Read back mis-compare, Flash process has errors").
+
+**The sector write** (`method_404`) uploads one 6,280-byte block with `E7 'HIT' 3B 06` and runs it
+with `E7 'HIT' 3B 07` (no data):
+
+| Offset | Size | Contents |
+|---|---|---|
+| `+0` | 74 | stub (`struct54_0`): sector address at `+8` and `+30`, byte count at `+48` (LE u32), `cmd_phase` address at `+64` (LE u16) |
+| `+74` | 1,136 | erase routine (`struct44_0`): chip ID, sector erase (`0x30`) at `flash_target`, blank check, 5 tries |
+| `+1210` | 972 | program routine (`struct57_0`): byte program with read-back, 10 tries per byte |
+| `+2182` | 4,096 | the sector, FirmCrypt-encrypted (`method_391`) |
+| `+6278` | 2 | the upload checksum |
+
+- The stub masks interrupts, erases, programs if the erase passed its blank check, writes 4 to
+  `cmd_phase` (which ends the command with good status) and unmasks interrupts. It never sets
+  `cmd_error`, so a failed erase or program also answers good: only a read-back shows it.
+- The routines are the drive's own flash code (`flash_erase_sector_cmd` and its helpers, around
+  `[orig47 @0x9002FB8E]`), with one change: for SST (`0xBF`) and PMC (`0x9D`) parts the firmware
+  erases `flash_target` and `flash_target + 0x1000`; JungleFlasher replaced the second erase with
+  NOPs. On those 4 KB-sector parts a write of sector `0x4000` erases `0x4000`–`0x4FFF` only, so
+  stealth code at `0x5000` survives. Atmel, Macronix and AMIC parts would erase an 8 KB block, but
+  only SST39SF020/SST39VF020 chips have been seen on these drives (user).
+- It uses `0046`/`0047`'s RAM variables on every revision (`flash_count 0x92C`, `flash_result
+  0x92E`, `flash_target 0x934`, `flash_src 0x938`); on the other revisions those addresses hold
+  other variables (e.g. `upload_len` on `0058`/`0059`). JungleFlasher has always sent it this way;
+  only `cmd_phase` is patched per group (`0x6D5`, `0x6D1`, `0x6D9`, `0x6DD`).
+- `BB/30`'s handler keeps no RAM copy of the key: it writes the flash and clears the
+  unlocked/authenticated flags, and authentication reads the key slot. A direct flash write
+  leaves the drive in the same state apart from those flags.
+
+**What the tool adds**, all host side (no commands before the write that JungleFlasher doesn't
+send):
+
+- A ready wait first, and at the end, as after the check, disable execute and read the flags.
+- The read must match the check's read of `0x5000`–`0x3E7FF`.
+- The image is built from the first read since the check, so a retry never takes a half-written
+  sector as its base. Only `0x4000`, or `0x3F000` left behind by a failed stability test, may
+  differ from it; anything else stops the write.
+- If the key is already in the flash, nothing is written (JungleFlasher would still run its
+  stability test).
+- The test sector is restored from the first read (JungleFlasher restores what it just read).
+- No "continue?" prompt: A was the go-ahead.
+
+**Tested off-console** (`tools/fakedrive`, 2026-12-11; the fake models the stub on an SST part and
+decrypts with the decrypt table, so the round trip checks the tool's encryption, and it bricks on
+`BB/30` with code at `0x5000`): LT+ 2.0 `0047` and `0059` pair with three sector writes
+(`0x3F000`, `0x3F000`, `0x4000`), no `BB/30`, and the flash ends up identical apart from the 16
+key bytes; a drive already holding the key gets no write; a write that doesn't take stops at the
+stability test, and a retry works; a corrupted vendor-block byte is caught by the read-back and a
+retry restores it from the first read; a code byte changed after the check, or a build with the
+wrong fingerprint, gets nothing written; a write that hangs stops with only the test sector
+touched. Stock `0047` and `0059` still pair with `BB/30`.
+
+**First hardware run:** use a drive with a known JungleFlasher dump (the LT+ 2.0 `0047` is
+ideal). Build with `DVDP_TRACE=1`, record every line from "Pairing drive" on, and the
+`Firmware:` line before it. Untested so far: a 6,280-byte upload from the 360 (the read routine
+is 384 bytes) and a `3B 07` that writes flash. Afterwards, dump the drive with JungleFlasher and
+compare it with the dump from before: only the 16 key bytes should differ.
+
 ## Earlier theories (ruled out)
 
 - **A disc in the drive** (the kernel's HCDF patch running in drive RAM): the second failure had
@@ -420,7 +513,8 @@ Before pairing a GDR3120L:
 1. **`0032`–`0059`:** the tool checks the firmware on its main screen, before A is
    offered. Record the `Firmware:` line and anything under it. For a first test of the check, a
    drive with a known JungleFlasher dump is best (`tools/hitachi_fw.py info` on the dump should
-   agree). Tested on `0047` drives (user, 2026-12-11).
+   agree). Tested on `0047` drives (user, 2026-12-11). On custom firmware, pairing writes the key
+   the JungleFlasher way: see "Pairing custom firmware" for what to record on its first run.
 2. **`0078`/`0079`:** safe with stock and every known custom firmware; the check only reports.
    `0078` is checked with the drive empty, `0079` only with the 79 Unlock CD in the drive (without
    it, it pairs unchecked). Both pair with the drive left in execute mode. On `0079` the check
